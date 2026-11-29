@@ -272,6 +272,21 @@ CREATE TABLE profile (
     updated_at TEXT NOT NULL
 );
 
+-- 冷启动导入进度（Phase 4）：断点续传的事实源
+CREATE TABLE import_progress (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_path TEXT NOT NULL,                  -- 源文件路径
+    block_hash  TEXT NOT NULL,                  -- session 内容哈希（含路径），续传键
+    status      TEXT NOT NULL DEFAULT 'done',   -- done | failed（failed 允许重试）
+    book_id     INTEGER REFERENCES books(id) ON DELETE SET NULL,
+    char_count  INTEGER NOT NULL DEFAULT 0,
+    message     TEXT NOT NULL DEFAULT '',       -- 失败原因
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    UNIQUE (source_path, block_hash),
+    CHECK (status IN ('done', 'failed'))
+);
+
 -- FTS5：应用层 jieba 分词后的文本，rowid 对齐业务主键
 CREATE VIRTUAL TABLE chapters_fts USING fts5(seg_text);
 CREATE VIRTUAL TABLE books_fts    USING fts5(seg_text);
@@ -355,7 +370,7 @@ CREATE VIRTUAL TABLE books_fts    USING fts5(seg_text);
 | **Phase 1** | 基础设施层：配置、存储、向量、LLM 接入、检索 | `config.py` `db.py` `vector_store.py` `llm_client.py` `retriever.py` + `tests/` | `pytest` 全绿；**真机已验证**落盘 + 512 维向量 + cosine + 混合召回 ✅ **已完成（122 项测试通过）** |
 | **Phase 2** | 管家对话层 + CLI | `butler.py` `main.py`（`/close` `/books` `/memory` `/rollback` `/sleep` `/exit`） | 多轮对话、按需翻书、超时自动封存 ✅ **已完成（157 项测试通过）** → 规范见 §9.1 |
 | Phase 3 | 睡眠复盘与图谱演化 | `sleep_cycle.py`、书内章节整理、权重复盘、L1 微调 | 封存后台作业产出章节摘要与边权更新 ✅ **已完成（202 项测试通过）** → 规范见 §9.2 |
-| Phase 4 | 冷启动导入与 CBR 判例索引 | `importer.py`、判例提炼与触发提醒 | 历史对话批量入库，症状命中能主动提醒 → **详见 §9.3** |
+| Phase 4 | 冷启动导入与 CBR 判例索引 | `importer.py`、判例提炼与触发提醒 | 历史对话批量入库，症状命中能主动提醒 ✅ **已完成（261 项测试通过）** → 规范见 §9.3 |
 | Phase 5 | 可选 Web UI | Streamlit/FastAPI | 可浏览书架、图谱与档案卡 |
 
 ### Phase 1 验收标准（本次交付）
@@ -499,8 +514,66 @@ L1 是**每轮都注入**的常驻上下文，必须严格分区，禁止混装�
 
 ### 9.3 Phase 4：冷启动导入（`importer.py`）
 
-- **批量**导入外部历史对话（微信/其他 LLM 导出等），切分建书、建章节、建初始 links。
-- ❌ **严禁逐本微调性格**：导入过程不得触发 `evolving_strategies` 的增量微调，避免早期噪声污染人设。
-- ✅ 导入完成后**仅做一次**宏观扫描：只取**最近 1～3 个月**的对话摘要，一次性初始化 `user_profile_card`（生成 1 个 `core_memory_versions` 版本）。
-- 导入的书默认 `status='sealed'`，`importance` 按对话长度与密度给初始值；CBR 提炼留给 Phase 3 复盘按需触发。
-- 大批量导入需分批提交（每批 ≤ 50 本）并打印进度，失败可断点续传（按来源文件摘要去重）。
+面向**百万 Token 级** Markdown 历史记录。核心矛盾是"要花的钱"与"要保的真"，
+因此整条流水线按"能本地算的绝不调模型"来设计。
+
+#### ① Markdown 解析与零成本初切
+
+- **入口**：单个 `.md/.markdown/.txt`，或文件夹（`rglob` 递归）。
+- **两层切分**：
+  1. **结构层**：1~2 级标题（`#` / `##`）切 section；分隔线（`---` / `***` / `___`）切正文块。
+     `###` 及更深**不算**边界（正文里常用它分小节）。
+  2. **角色层**：块首识别角色标记，支持 `**[USER]**`、`**User**`、`User:`、`你：`、
+     `用户：`、`**[ASSISTANT]**`、`AI：`、`助手：`、`**[HUMAN]**` 等；同角色连续块合并。
+- **无角色标记时**：按"轮次交替"猜测（user → assistant → user…），保证内容不被吞掉。
+- **语义断崖兜底**：本地 bge 计算相邻两条用户发言的余弦相似度，
+  低于 `SEMANTIC_CUT_THRESHOLD`（0.35）即切分会话；embedder 不可用或报错时静默退化为结构化切分。
+- **噪声过滤**：会话总字数 < `MIN_SESSION_CHARS`（150）直接跳过（寒暄/单句）。
+- **体积上限**：单本 ≤ `MAX_SESSION_CHARS_FOR_LLM`（12000 字）、≤ 40 条消息，超出继续切。
+
+#### ② 防烧钱与防限流
+
+- 切章、双层摘要、CBR 提炼**一律 `CHAT_MODEL`**（qwen-plus）；全流程禁止用 `SLEEP_MODEL` 扫原文。
+- **串行执行**（默认 `delay=0.4s`），429 额外指数退避（2s/4s/8s，最多 3 次）。
+- 单本最多 2 次模型调用：1 次摘要（书名 + 整书摘要 + 逐章摘要）+ 1 次 CBR（仅当 ≥ 500 字）。
+- 章节由代码按 `CHAPTER_TARGET_CHARS`（3500 字）切好再让模型逐段写摘要，
+  保证"章 ↔ 原文"映射确定，不依赖模型自行划界。
+
+#### ③ 断点续传
+
+- 续传键：`sha256(source_path + 规范化正文)[:32]` → `import_progress.block_hash`。
+- **书与进度同事务落盘**（`db.batch()` 内 `create_book` + `add_chapters` + `seal_book` + `mark_imported`），
+  避免"书建了但进度没记"导致重跑重复建书。
+- `status='failed'` 的块下次自动重试；`status='done'` 的块直接跳过，**零 Token 消耗**。
+- 只在**本次真的导入了新书**时才跑宏观扫描，纯续传不触发任何模型调用。
+
+#### ④ 零成本初始建网
+
+- 导入完成后，用本地 bge 算各书 `title + summary` 的向量，两两余弦相似度。
+- 每本书取 Top-3 邻居，`similarity ≥ MIN_LINK_SIMILARITY`（0.45）才建边，
+  `weight = similarity`、`half_life_days = 3×` 默认值、`created_by='import'`。
+- 两书之间已存在边（任意方向）则不重复建。
+
+#### ⑤ 严禁逐本微调性格（防漂移铁律）
+
+- 逐本导入期间**绝不**调用 L1 微调（`core_memory_versions` 数量保持不变）。
+- 全部结束后只做**一次**宏观扫描：取最近 `MACRO_SCAN_BOOK_LIMIT`（30）本导入书的摘要，
+  用 `SLEEP_MODEL` 产出 `fact_updates / goal_additions / taboo_additions / strategy_additions`，
+  合并进 `user_profile_card` 与 `evolving_strategies`（仍受 800 字硬约束），新增 1 个版本快照。
+- `immutable_persona` 不动。
+
+#### ⑥ CBR 症状命中提醒（`butler.py`）
+
+- 每轮召回的命中书里，若有 `cbr_json` 且 `trigger_symptoms` 与 `core_axiom` 都非空，
+  在召回区追加 **`【⚡ 判例命中 · 你过去踩过同类的坑】`** 区块（按书去重）。
+- 区块内显式约束：结合用户**眼前的具体事**点醒、不照本宣科背公理、
+  不说「根据过往判例」这类机械话术、对不上就当没看见。
+
+#### ⑦ CLI
+
+- `/import <文件或文件夹> [--dry-run] [--limit N]`：`--dry-run` 只做本地切分并预估书数/字符数，
+  不调用任何模型；`--limit` 便于先小批量试跑。
+- 用 `rich` 进度条展示"第 N/M 本"，结束后报告新增书数、续传跳过数、失败数、
+  import 边数、CBR 提炼清单、L1 版本变化。
+- 注意：`--db` 指定别的库时，向量目录会切到 `<db>.chroma`，
+  避免不同库的 `chapter_id` 在同一个 Chroma 集合里互相覆盖。

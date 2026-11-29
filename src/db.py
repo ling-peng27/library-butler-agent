@@ -180,6 +180,22 @@ CREATE TABLE IF NOT EXISTS profile (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS import_progress (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_path TEXT NOT NULL,
+    block_hash  TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'done',
+    book_id     INTEGER REFERENCES books(id) ON DELETE SET NULL,
+    char_count  INTEGER NOT NULL DEFAULT 0,
+    message     TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    UNIQUE (source_path, block_hash),
+    CHECK (status IN ('done', 'failed'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_import_source ON import_progress(source_path, block_hash);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS chapters_fts USING fts5(seg_text);
 CREATE VIRTUAL TABLE IF NOT EXISTS books_fts    USING fts5(seg_text);
 """
@@ -1060,6 +1076,107 @@ class LibraryDB:
         rows = self.conn.execute("SELECT key, value FROM profile").fetchall()
         return {row["key"]: self.get_profile(row["key"]) for row in rows}
 
+    # ------------------------------------------------------------ 导入进度（Phase 4）
+
+    def is_imported(self, source_path: str, block_hash: str) -> bool:
+        """该文件里的这个块是否已成功导入过（断点续传的核心判断）。"""
+        row = self.conn.execute(
+            "SELECT status FROM import_progress WHERE source_path = ? AND block_hash = ?",
+            (str(source_path), str(block_hash)),
+        ).fetchone()
+        return bool(row and row["status"] == "done")
+
+    def get_import_row(self, source_path: str, block_hash: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM import_progress WHERE source_path = ? AND block_hash = ?",
+            (str(source_path), str(block_hash)),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def mark_imported(
+        self,
+        source_path: str,
+        block_hash: str,
+        book_id: int | None = None,
+        char_count: int = 0,
+        status: str = "done",
+        message: str = "",
+    ) -> None:
+        """记录一个块的导入结果。`done` 会被续传跳过，`failed` 允许下次重试。"""
+        if status not in ("done", "failed"):
+            raise ValueError(f"非法导入状态：{status}")
+        now = to_iso()
+        self.conn.execute(
+            "INSERT INTO import_progress (source_path, block_hash, status, book_id,"
+            " char_count, message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(source_path, block_hash) DO UPDATE SET"
+            "   status = excluded.status,"
+            "   book_id = COALESCE(excluded.book_id, import_progress.book_id),"
+            "   char_count = excluded.char_count,"
+            "   message = excluded.message,"
+            "   updated_at = excluded.updated_at",
+            (
+                str(source_path),
+                str(block_hash),
+                status,
+                int(book_id) if book_id is not None else None,
+                int(char_count),
+                message,
+                now,
+                now,
+            ),
+        )
+        self._commit()
+
+    def import_stats(self) -> dict[str, int]:
+        """导入统计：成功/失败/涉及文件数/总字符。"""
+        rows = self.conn.execute(
+            "SELECT status, COUNT(*) AS n, COALESCE(SUM(char_count), 0) AS chars"
+            " FROM import_progress GROUP BY status"
+        ).fetchall()
+        stats = {"done": 0, "failed": 0, "chars": 0, "files": 0, "books": 0}
+        for row in rows:
+            stats[row["status"]] = int(row["n"])
+            stats["chars"] += int(row["chars"])
+        stats["files"] = int(
+            self.conn.execute(
+                "SELECT COUNT(DISTINCT source_path) AS n FROM import_progress"
+            ).fetchone()["n"]
+        )
+        stats["books"] = int(
+            self.conn.execute(
+                "SELECT COUNT(*) AS n FROM import_progress WHERE book_id IS NOT NULL"
+            ).fetchone()["n"]
+        )
+        return stats
+
+    def imported_book_ids(self, limit: int = 200) -> list[int]:
+        rows = self.conn.execute(
+            "SELECT book_id FROM import_progress WHERE book_id IS NOT NULL"
+            " ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [int(row["book_id"]) for row in rows]
+
+    def recent_imported_books(self, limit: int = 30) -> list[dict[str, Any]]:
+        """最近导入的书（按书的创建时间倒序），供 L1 宏观扫描使用。"""
+        rows = self.conn.execute(
+            "SELECT b.* FROM import_progress p JOIN books b ON b.id = p.book_id"
+            " WHERE p.book_id IS NOT NULL ORDER BY b.id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        seen: set[int] = set()
+        books: list[dict[str, Any]] = []
+        for row in rows:
+            book_id = int(row["id"])
+            if book_id in seen:
+                continue
+            seen.add(book_id)
+            book = self._book_dict(row)
+            if book is not None:
+                books.append(book)
+        return books
+
     # ------------------------------------------------------------ 工具
 
     def count(self, table: str) -> int:
@@ -1070,6 +1187,7 @@ class LibraryDB:
             "profile",
             "messages",
             "core_memory_versions",
+            "import_progress",
         }:
             raise ValueError(f"不支持统计的表：{table}")
         row = self.conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()

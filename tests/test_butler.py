@@ -628,3 +628,105 @@ def test_sleep_backlog_only_unreviewed(settings, db) -> None:
 
     assert {report.book_id for report in reports} == {first.book_id, second.book_id}
     assert butler.sleep_backlog() == []  # 都已复盘
+
+
+# ---------------------------------------------------------------- Phase 4 CBR 提醒
+
+def seed_cbr_book(
+    db: db_module.LibraryDB,
+    title: str = "汇报翻车复盘",
+    text: str = "那天汇报被领导当众问住，我整个人都僵住了。",
+    symptoms: list | None = None,
+    axiom: str = "把注意力从「表现好」转移到「说清楚」，并提前准备问答清单。",
+    domain: str = "工作推进",
+) -> int:
+    book_id = db.create_book(title, topic="工作")
+    db.add_chapter(book_id, 1, text[:20], text, title="汇报现场")
+    db.update_book(
+        book_id,
+        cbr_json=json.dumps(
+            {
+                "cbr_domain": domain,
+                "trigger_symptoms": symptoms
+                if symptoms is not None
+                else ["汇报前手心出汗", "怕被问住"],
+                "core_axiom": axiom,
+                "confidence": 0.85,
+            },
+            ensure_ascii=False,
+        ),
+    )
+    db.seal_book(book_id, summary=text[:20])
+    return book_id
+
+
+def test_cbr_alert_in_recall(settings, db) -> None:
+    book_id = seed_cbr_book(db)
+    butler, _ = build(settings, db, [])
+
+    text, hits = butler.recall("汇报被问住")
+
+    assert any(hit.book_id == book_id for hit in hits)
+    assert "判例命中" in text
+    assert "汇报前手心出汗" in text
+    assert "提前准备问答清单" in text
+    assert "不要照本宣科" in text or "不要照本宣科背诵公理" in text
+
+
+def test_cbr_alert_absent_without_cbr(settings, db) -> None:
+    seed_old_book(db, "普通书", "那天汇报被问住了")
+    butler, _ = build(settings, db, [])
+
+    text, _ = butler.recall("汇报被问住")
+
+    assert "判例命中" not in text
+
+
+def test_cbr_alert_requires_symptoms_and_axiom(settings, db) -> None:
+    no_symptoms = seed_cbr_book(db, "缺症状", "汇报被问住的那次", symptoms=[])
+    butler, _ = build(settings, db, [])
+
+    text, _ = butler.recall("汇报被问住")
+    assert "判例命中" not in text
+    assert no_symptoms > 0
+
+
+def test_cbr_alert_requires_axiom(settings, db) -> None:
+    seed_cbr_book(db, "缺公理", "汇报被问住的那次", axiom="")
+    butler, _ = build(settings, db, [])
+
+    text, _ = butler.recall("汇报被问住")
+    assert "判例命中" not in text
+
+
+def test_cbr_alert_dedupes_by_book(settings, db) -> None:
+    book_id = seed_cbr_book(db)
+    db.add_chapter(book_id, 2, "第二次汇报", "又一次汇报被问住了", title="第二次")
+    butler, _ = build(settings, db, [])
+
+    _text, hits = butler.recall("汇报被问住")
+    assert len(hits) >= 2, "两个章节都应命中"
+
+    block = butler.cbr_alerts(hits)
+    assert block.count("汇报翻车复盘") == 1, "同一本书只应出现一次判例条目"
+
+
+def test_cbr_alert_injected_into_system_prompt(settings, db) -> None:
+    seed_cbr_book(db)
+    butler, fake = build(settings, db, [reply("我记得那次。")])
+
+    butler.respond("又要汇报了，我怕被问住")
+
+    system_messages = [
+        message["content"]
+        for message in fake.calls[0]["messages"]
+        if message["role"] == "system"
+    ]
+    joined = "\n".join(system_messages)
+    assert "判例命中" in joined
+    assert "提前准备问答清单" in joined
+
+
+def test_cbr_alerts_empty_when_no_hits(settings, db) -> None:
+    butler, _ = build(settings, db, [])
+    assert butler.cbr_alerts([]) == ""

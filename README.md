@@ -153,6 +153,9 @@ python main.py --db data/other.db   # 指定数据库（调试/多档案）
 | `/sleep` | 复盘所有**尚未复盘**的已封存书籍 |
 | `/sleep <id>` | 只复盘指定书 |
 | `/sleep <id> --force` | 重跑复盘（已复盘的书也会重新整理） |
+| `/import <路径>` | 导入 `.md` 历史对话（单个文件或文件夹递归） |
+| `/import <路径> --dry-run` | 只做本地切分，预估会切出多少本书（不调模型） |
+| `/import <路径> --limit 5` | 先小批量试跑 5 本 |
 | `/help` | 命令列表 |
 | `/exit` | 退出（退出前自动封存并复盘未完成的书） |
 
@@ -197,6 +200,58 @@ python main.py --db data/other.db   # 指定数据库（调试/多档案）
 
 每次变动（含回滚本身）都追加一行快照，`core_memory_versions` 只增不删。
 
+### 冷启动导入（Phase 4）
+
+把你过去所有的 `.md` 对话记录灌进图书馆。
+
+```text
+/import D:\历史对话 --dry-run      # 先看会切出多少本书、多少字符（不花 Token）
+/import D:\历史对话 --limit 3      # 先试跑 3 本，检查摘要质量
+/import D:\历史对话                # 正式导入（已导入的块会自动跳过）
+```
+
+支持的 Markdown 格式（越结构化越准）：
+
+```markdown
+# 会话标题
+
+**[USER]**
+
+问题……
+
+---
+
+**[ASSISTANT]**
+
+回答……
+```
+
+也识别 `#`/`##` 标题、`---` 分隔线、`User:`/`你：`/`AI：`/`助手：` 等角色前缀；
+没有角色标记或会话边界时，会用本地 bge 计算相邻发言的语义断崖来切分。
+
+**成本与安全**：
+
+- 全程用 `CHAT_MODEL`（qwen-plus）串行处理，**绝不**用 qwen-max 扫原文；429 自动指数退避。
+- 每本书最多 2 次调用（摘要 + CBR，且 CBR 只对 ≥500 字的会话做）。
+- 逐本落盘 + `import_progress` 记录哈希，**中断后重跑自动续传**，不重复花 Token。
+- 导入期间**绝不**逐本改人设；全部结束后只做一次宏观扫描（qwen-max）初始化档案卡。
+
+### CBR 症状命中提醒
+
+当召回到的书带有判例（`cbr_json`），系统提示里会出现：
+
+```
+【⚡ 判例命中 · 你过去踩过同类的坑】
+以下是你自己沉淀的复盘。只有当用户此刻的处境真的对上号时才用：
+- 要用他眼前的具体事去点醒，不要照本宣科背诵公理；
+...
+- 《职场汇报中的数据与尊严》｜领域：工作推进
+  当时出现的症状：当众被突然打断质疑、被问住时脑子空白几秒……
+  归纳出的公理：被问住时的缓冲话术不是退让，而是主动掌控节奏……
+```
+
+管家会被明确要求"结合眼前处境自然点醒"，而不是背诵抽象法条。
+
 ## 6. 目录结构
 
 ```text
@@ -208,14 +263,16 @@ src/
 ├── llm_client.py    # openai SDK 封装：chat / chat_json / chat_with_tools
 ├── retriever.py     # BM25 + 向量 RRF 融合 + 双向加权图扩散
 ├── persona.py       # L1 不可变基因与初始化引导（butler / sleep_cycle 共用）
-├── butler.py        # Phase 2：L1 三区 / 动态召回 / 工具调用 / 动态成书
-└── sleep_cycle.py   # Phase 3：双层摘要 / CBR / 边权复盘 / L1 微调
+├── butler.py        # Phase 2：L1 三区 / 动态召回 / 工具调用 / 动态成书 / CBR 提醒
+├── sleep_cycle.py   # Phase 3：双层摘要 / CBR / 边权复盘 / L1 微调
+└── importer.py      # Phase 4：Markdown 批量导入 / 断点续传 / 零成本建网
 scripts/
 ├── smoke_test.py      # Phase 1 离线/联调自检
 ├── smoke_models.py    # 逐角色真实调用百炼（chat + JSON）
 ├── smoke_vector.py    # 向量真机闭环（落盘 / 512 维 / cosine / RRF）
 └── fetch_bge_model.py # 从魔搭拉取 bge 权重
 tests/                 # pytest 用例（假客户端 / 假向量库）
+├── fixtures/history_sample.md  # 导入解析用的样例历史记录
 data/                  # 运行期数据（已 gitignore）
 ├── library.db
 ├── chroma_db/

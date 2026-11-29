@@ -375,7 +375,48 @@ class Butler:
                 where += f" 第{hit.chapter_id}章片段"
             lines.append(f"- {where}（相关度 {hit.score:.4f}）：{summary}")
         text = "\n".join(lines)
+
+        cbr_block = self.cbr_alerts(kept)
+        if cbr_block:
+            text = f"{text}\n\n{cbr_block}"
         return text, kept
+
+    def cbr_alerts(self, hits: Sequence[RetrievalHit]) -> str:
+        """把召回书里命中的 CBR 判例整理成醒目的提示块（DESIGN.md §9.3）。"""
+        lines: list[str] = []
+        seen: set[int] = set()
+        for hit in hits:
+            book_id = int(hit.book_id)
+            if book_id in seen:
+                continue
+            seen.add(book_id)
+            book = self.db.get_book(book_id)
+            if not book:
+                continue
+            cbr = book.get("cbr") or {}
+            symptoms = [str(item).strip() for item in (cbr.get("trigger_symptoms") or []) if str(item).strip()]
+            axiom = str(cbr.get("core_axiom") or "").strip()
+            if not symptoms or not axiom:
+                continue
+            domain = str(cbr.get("cbr_domain") or "").strip() or "未标注"
+            lines.append(f"- 《{book.get('title', '')}》｜领域：{domain}")
+            lines.append(f"  当时出现的症状：{'、'.join(symptoms)}")
+            lines.append(f"  归纳出的公理：{axiom}")
+
+        if not lines:
+            return ""
+
+        return "\n".join(
+            [
+                "【⚡ 判例命中 · 你过去踩过同类的坑】",
+                "以下是你自己沉淀的复盘。只有当用户此刻的处境真的对上号时才用：",
+                "- 要用他**眼前的具体事**去点醒，不要照本宣科背诵公理；",
+                "- 不要说「根据过往判例」「系统提示」这类机械话术；",
+                "- 如果对不上，就当没看见，别硬套。",
+                "",
+                *lines,
+            ]
+        )
 
     def _history(self, book_id: int, limit: int = HISTORY_MESSAGE_LIMIT) -> list[dict[str, Any]]:
         """最近的对白，用于还原多轮上下文（不含工具消息与切分元数据）。"""

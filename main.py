@@ -33,6 +33,13 @@ for _stream in (sys.stdout, sys.stderr):
 from rich.console import Console, Group  # noqa: E402
 from rich.markdown import Markdown  # noqa: E402
 from rich.panel import Panel  # noqa: E402
+from rich.progress import (  # noqa: E402
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    TextColumn,
+    TimeElapsedColumn,
+)
 from rich.table import Table  # noqa: E402
 from rich.text import Text  # noqa: E402
 
@@ -48,7 +55,10 @@ HELP_TEXT = """[bold]可用命令[/bold]
   [cyan]/books[/cyan]            查看书架
   [cyan]/memory[/cyan]           查看当前 L1 人设与档案卡
   [cyan]/rollback <版本号>[/cyan] 回滚 L1 到指定版本
-  [cyan]/sleep[/cyan]            睡眠复盘（Phase 3 待实现）
+  [cyan]/sleep[/cyan]            睡眠复盘（默认只跑未复盘的）
+  [cyan]/sleep <id> --force[/cyan] 重跑指定书的复盘
+  [cyan]/import <路径>[/cyan]     导入 .md 历史对话（文件或文件夹）
+  [cyan]/import <路径> --dry-run[/cyan] 只预估会切出多少本书
   [cyan]/help[/cyan]             显示本帮助
   [cyan]/exit[/cyan]             退出（自动封存未完成的书）
 
@@ -141,6 +151,131 @@ def flush_pending(butler: Butler) -> None:
     if not butler.pending_reviews:
         return
     run_reviews(butler, butler.run_pending_reviews, "正在进行睡眠复盘…")
+
+
+def print_import_report(report: Any) -> None:
+    """打印导入结果（或 dry-run 预估）。"""
+    if getattr(report, "dry_run", False):
+        table = Table(title="🧮 导入预估（dry-run，未调用任何模型）", header_style="bold cyan")
+        table.add_column("项目", style="dim")
+        table.add_column("数值", justify="right")
+        table.add_row("扫描文件", str(len(report.files)))
+        table.add_row("识别 section", str(report.sessions_total + report.sessions_skipped_noise))
+        table.add_row("可导入会话", str(report.sessions_total))
+        table.add_row("噪声已跳过", str(report.sessions_skipped_noise))
+        table.add_row("总字符数", f"{report.chars_total:,}")
+        approx_books = report.sessions_total
+        table.add_row("预计成书", f"{approx_books} 本")
+        table.add_row("预计模型调用", f"约 {approx_books * 2} 次（CHAT_MODEL）")
+        console.print(table)
+        console.print(
+            "[dim]去掉 --dry-run 即可真正导入；已导入过的块会自动跳过。[/dim]"
+        )
+        return
+
+    lines = [
+        f"[bold]导入完成[/bold] 用时 {report.elapsed:.1f}s",
+        f"新增书籍 [bold green]{report.books_created}[/bold green] 本"
+        f"（{report.chars_total:,} 字符）",
+    ]
+    if report.sessions_already_done:
+        lines.append(f"[dim]断点续传：跳过已导入 {report.sessions_already_done} 块[/dim]")
+    if report.sessions_skipped_noise:
+        lines.append(f"[dim]跳过寒暄噪声 {report.sessions_skipped_noise} 块[/dim]")
+    if report.sessions_failed:
+        lines.append(f"[red]失败 {report.sessions_failed} 块（可重跑续传）[/red]")
+    if report.links_created:
+        lines.append(f"[cyan]🔗 初始建网：写入 {report.links_created} 条 import 关联边[/cyan]")
+
+    cbr_books = [result.title for result in report.results if result.has_cbr]
+    if cbr_books:
+        lines.append(f"[magenta]📌 提炼 CBR 判例 {len(cbr_books)} 本：[/magenta]")
+        for title in cbr_books[:8]:
+            lines.append(f"  · {title}")
+        if len(cbr_books) > 8:
+            lines.append(f"  · …… 还有 {len(cbr_books) - 8} 本")
+
+    if report.memory_changed:
+        lines.append(
+            f"[green]🧠 L1 宏观初始化 → 新版本 v{report.memory_version}[/green]"
+            f"（扫描 {report.macro_scanned} 本书，唯一一次）"
+        )
+    elif report.macro_scanned:
+        lines.append(f"[dim]🧠 L1 宏观扫描 {report.macro_scanned} 本，无明显新增认知[/dim]")
+
+    for failure in report.failures[:5]:
+        lines.append(f"[yellow]  ! {Path(failure.source_path).name} #{failure.index}：{failure.error[:80]}[/yellow]")
+
+    console.print(Panel("\n".join(lines), title="[bold]📥 冷启动导入[/bold]", border_style="cyan"))
+
+
+def handle_import(butler: Butler, argument: str) -> None:
+    """`/import <路径> [--dry-run] [--limit N]`。"""
+    from src.importer import Importer, collect_markdown_files
+
+    tokens = [item for item in (argument or "").split() if item]
+    flags = {token for token in tokens if token.startswith("-")}
+    paths = [token for token in tokens if not token.startswith("-")]
+
+    if not paths:
+        console.print("[yellow]用法：/import <文件或文件夹> [--dry-run] [--limit N][/yellow]")
+        return
+
+    target = Path(paths[0].strip('"').strip("'"))
+    dry_run = "--dry-run" in flags or "-n" in flags
+
+    limit: int | None = None
+    for index, token in enumerate(tokens):
+        if token in ("--limit", "-l") and index + 1 < len(tokens) and tokens[index + 1].isdigit():
+            limit = int(tokens[index + 1])
+
+    try:
+        files = collect_markdown_files(target)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        return
+    if not files:
+        console.print("[yellow]该路径下没有 .md/.markdown/.txt 文件。[/yellow]")
+        return
+
+    importer = Importer(
+        db=butler.db,
+        llm=butler.llm,
+        settings=butler.settings,
+        vector_store=butler.vector_store,
+    )
+
+    if dry_run:
+        with console.status("[dim]正在切分（本地，不调用模型）…[/dim]", spinner="dots"):
+            report = importer.run(target, dry_run=True)
+        print_import_report(report)
+        return
+
+    progress = Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    )
+    with progress:
+        task = progress.add_task("正在导入", total=None)
+
+        def on_progress(done: int, total: int, item: Any) -> None:
+            progress.update(
+                task,
+                total=total,
+                completed=done,
+                description=f"正在导入 《{item.preview[:18]}》"
+                if done < total
+                else "正在收尾",
+            )
+
+        report = importer.run(target, dry_run=False, limit=limit, progress=on_progress)
+
+    print_import_report(report)
+    if report.books_created:
+        console.print("[dim]提示：导入的书默认已封存；可用 /books 查看，用 /sleep 单独复盘某本。[/dim]")
 
 
 def print_banner(butler: Butler, vector_ready: bool) -> None:
@@ -349,6 +484,8 @@ def dispatch(butler: Butler, line: str) -> bool:
         handle_rollback(butler, argument)
     elif command == "sleep":
         handle_sleep(butler, argument)
+    elif command == "import":
+        handle_import(butler, argument)
     else:
         console.print(f"[yellow]未知命令 /{command}[/yellow]，输入 /help 查看可用命令。")
     return True
@@ -372,6 +509,14 @@ def main() -> int:
 
     settings.ensure_data_dirs()
     db = LibraryDB(args.db or settings.db_path)
+
+    # 用 --db 指定别的库时，向量目录必须跟着走。
+    # 否则不同库共用同一个 Chroma 集合，chapter_id 会互相覆盖。
+    if args.db:
+        from dataclasses import replace
+
+        settings = replace(settings, chroma_dir=Path(args.db).with_suffix(".chroma"))
+        settings.ensure_data_dirs()
 
     store = None
     vector_ready = False
@@ -409,11 +554,13 @@ def main() -> int:
     try:
         while True:
             try:
-                line = console.input("[bold cyan]你 ›[/bold cyan] ").strip()
+                line = console.input("[bold cyan]你 ›[/bold cyan]").strip()
             except (EOFError, KeyboardInterrupt):
                 console.print()
                 break
 
+            # 管道/文件输入可能带 UTF-8 BOM，先剥掉再判断命令
+            line = line.lstrip("\ufeff").strip()
             if not line:
                 continue
             if line.startswith("/"):

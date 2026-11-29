@@ -1,0 +1,22 @@
+# Phase 1 依赖：LLM 走阿里云百炼 OpenAI 兼容接口
+openai>=1.55.0
+python-dotenv>=1.0.0
+pydantic>=2.7.0
+
+# 中文分词与本地检索
+jieba>=0.42.1
+
+# 向量检索（已实测：chromadb 1.5.9 / sentence-transformers 6.3.0 / torch 2.15.0 / Python 3.14）
+# 首次运行会下载 bge-small-zh-v1.5（约 95MB），国内可设 HF_ENDPOINT=https://hf-mirror.com
+chromadb>=1.0.0
+sentence-transformers>=3.0.0
+torch>=2.2.0
+
+# CLI 美化（Phase 2 起使用）
+rich>=13.7.0
+
+# 测试
+pytest>=8.0.0
+
+# 冒烟脚本用到的数值校验
+numpy>=1.26.0

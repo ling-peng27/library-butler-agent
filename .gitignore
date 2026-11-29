@@ -1,0 +1,20 @@
+# 密钥
+.env
+*.env
+
+# 本地数据（SQLite / ChromaDB）
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 测试与工具缓存
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/

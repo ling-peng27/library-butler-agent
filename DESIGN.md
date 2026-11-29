@@ -318,7 +318,8 @@ CREATE VIRTUAL TABLE books_fts    USING fts5(seg_text);
 | `model` | 模型推测建立（默认） | Phase 3 复盘自动识别出的弱关联 |
 | `import` | 冷启动导入时批量生成 | Phase 4 `importer.py` |
 
-规则：`upsert_link` 冲突更新时**保留原始来源**，不因模型后续触碰而把用户手工建的边改写成 `model`。
+规则：`upsert_link` 冲突更新时按**用户确认优先**合并来源：`user` 可覆盖 `model`/`import`；
+`model` 不会把 `user` 或 `import` 的边降级。即"user 向上覆盖，model 向下不覆盖"。
 
 ### 6.5 批量写入与 FTS 事务
 
@@ -350,7 +351,7 @@ CREATE VIRTUAL TABLE books_fts    USING fts5(seg_text);
 | 阶段 | 范围 | 交付物 | 验收 |
 | --- | --- | --- | --- |
 | **Phase 1** | 基础设施层：配置、存储、向量、LLM 接入、检索 | `config.py` `db.py` `vector_store.py` `llm_client.py` `retriever.py` + `tests/` | `pytest` 全绿；**真机已验证**落盘 + 512 维向量 + cosine + 混合召回 ✅ **已完成（122 项测试通过）** |
-| Phase 2 | 管家对话层 + CLI | `butler.py` `main.py`（`/close` `/sleep` `/rollback` 骨架） | 能多轮对话、按需翻书、超时自动封存 → **详见 §9.1** |
+| **Phase 2** | 管家对话层 + CLI | `butler.py` `main.py`（`/close` `/books` `/memory` `/rollback` `/sleep` `/exit`） | 多轮对话、按需翻书、超时自动封存 ✅ **已完成（157 项测试通过）** → 规范见 §9.1 |
 | Phase 3 | 睡眠复盘与图谱演化 | `sleep_cycle.py`、书内章节整理、权重复盘、L1 微调 | 封存后台作业产出章节摘要与边权更新 → **详见 §9.2** |
 | Phase 4 | 冷启动导入与 CBR 判例索引 | `importer.py`、判例提炼与触发提醒 | 历史对话批量入库，症状命中能主动提醒 → **详见 §9.3** |
 | Phase 5 | 可选 Web UI | Streamlit/FastAPI | 可浏览书架、图谱与档案卡 |
@@ -388,10 +389,12 @@ L1 是**每轮都注入**的常驻上下文，必须严格分区，禁止混装�
 
 #### 9.1.2 召回预算与动态检索
 
-- 每轮都调用 `retriever.search()` 做**动态召回**，不做一次性缓存。
+- 每轮都调用 `retriever.search()` 做**动态召回**，不做一次性缓存；当前这本书自身的内容不参与召回（它已在上下文里）。
 - 注入的召回摘要总预算 **`RECALL_TOKEN_BUDGET = 2000` tokens**（`approx_tokens = 中文字符数 + 英文词数×1.3` 粗估即可）。
 - 超预算时按 `score` **从低到高**丢弃，且优先丢「仅图扩散带出的书级命中」（`chapter_id is None`），保留原文命中。
-- 召回结果同时写入当轮 `messages.referenced_book_ids`。
+- 召回结果同时写入当轮 `messages.referenced_book_ids`，并刷新对应 `links.last_touched_at`（两书之间已有边则复用并微量加权，没有则以 `weight=0.3`、`created_by='model'` 建边）。
+- 历史对白注入上限 **`HISTORY_MESSAGE_LIMIT = 12`** 条（仅 `user`/`assistant`，不含 `tool` 与 `topic_router` 元数据行）。
+- **空召回抑制编造**：召回为空时注入明确提示"你还没有任何相关记忆"，并在人格中加入硬约束——不得声称"我记得你提过"，不得虚构对方的职业、公司、家人或经历。
 
 #### 9.1.3 工具注册（OpenAI 格式，绑定 `CHAT_MODEL`）
 
@@ -413,23 +416,26 @@ L1 是**每轮都注入**的常驻上下文，必须严格分区，禁止混装�
 每轮用户消息后，用 `LITE_MODEL` 做一次**轻量判断**（`chat_json` + 小 schema），输出：
 
 ```json
-{"relation": "same_topic | associative | unrelated", "reason": "不超过 20 字"}
+{"relation": "same_topic | new_chapter | new_book", "reason": "不超过 20 字"}
 ```
 
 决策矩阵：
 
-| 判定 | 动作 |
-| --- | --- |
-| `unrelated`（完全无关的新话题） | **自动封存**当前书 → 新建书 |
-| `associative`（系统思维联想，仍是同一心理主题） | 同书下**新开 chapter** |
-| `same_topic` | 继续当前 chapter |
+| 判定 | 语义 | 动作 |
+| --- | --- | --- |
+| `same_topic` | 同一话题的延续、追问、补充细节 | 继续当前 chapter |
+| `new_chapter` | 联想跃迁，但仍属同一心理主题/人生议题 | 同书下**新开 chapter** |
+| `new_book` | 完全无关的新话题 | **封存**当前书 → 新建书 |
+
+兼容别名：`associative → new_chapter`、`unrelated → new_book`、`same/continue → same_topic`；无法识别时按 `same_topic` 处理。
 
 补充规则：
 
-- **绝对时间**：距上次活跃超过 `BOOK_TIMEOUT_HOURS`（默认 **2 小时**）→ 无论判定如何，一律封存旧书、开新书（长时间跨度即使同主题也必须是新书，避免时间线混淆）。
-- `LITE_MODEL` 调用失败/超时/429：**降级为 `same_topic`**（保守不切分），仅记录告警，不得阻塞对话。
-- 封存动作：`books.status='sealed'`、写入 `chapters.raw_text` 快照，并投递 Phase 3 复盘任务。
-- 切分判定与理由写入该轮 `messages`（`tool_name='topic_router'` 的元数据行），便于事后审计。
+- **绝对时间**：距上次活跃超过 `BOOK_TIMEOUT_HOURS`（默认 **2 小时**）→ 无论判定如何，一律封存旧书、开新书（长时间跨度即使同主题也必须是新书，避免时间线混淆）。该分支**不调用** LITE_MODEL，省一次请求。
+- `LITE_MODEL` 调用失败/超时/429/JSON 不合法：**降级为 `same_topic`**（保守不切分），仅在 CLI 上提示"判定降级"，不得阻塞对话。
+- 启动恢复：若存在 `status='open'` 的书，未超时则恢复该书及其最后一章；已超时则先封存再新建。
+- 封存动作：`books.status='sealed'`、写入 `books.sealed_at` 与全书摘要，并把每章原文快照固化进 `chapters.raw_text`（同时刷新 FTS 与 ChromaDB），投递 Phase 3 复盘任务。
+- 切分判定与理由写入该轮 `messages`（`role='system'`、`tool_name='topic_router'` 的元数据行），且**不进入**后续历史上下文。
 
 #### 9.1.5 CLI 指令（`main.py`）
 

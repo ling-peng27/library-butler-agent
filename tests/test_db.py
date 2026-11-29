@@ -474,7 +474,7 @@ def test_upsert_link_rejects_unknown_creator(db: db_module.LibraryDB) -> None:
 
 
 def test_upsert_link_preserves_original_creator(db: db_module.LibraryDB) -> None:
-    """用户手工建的边，不应被模型后续触碰改写来源。"""
+    """模型不得把用户手工建的边降级为 model。"""
     first = db.create_book("A")
     second = db.create_book("B")
     db.upsert_link(first, second, weight=0.4, created_by="user")
@@ -483,6 +483,23 @@ def test_upsert_link_preserves_original_creator(db: db_module.LibraryDB) -> None
     edge = db.neighbors(first)[0]
     assert edge["created_by"] == "user"
     assert edge["weight"] == pytest.approx(0.9)
+
+
+def test_upsert_link_user_confirmation_promotes(db: db_module.LibraryDB) -> None:
+    """用户显式确认应能把 model 推测的边升级为 user。"""
+    first = db.create_book("A")
+    second = db.create_book("B")
+    db.upsert_link(first, second, created_by="model")
+    db.upsert_link(first, second, created_by="user")
+    assert db.neighbors(first)[0]["created_by"] == "user"
+
+
+def test_upsert_link_model_does_not_downgrade_import(db: db_module.LibraryDB) -> None:
+    first = db.create_book("A")
+    second = db.create_book("B")
+    db.upsert_link(first, second, created_by="import")
+    db.upsert_link(first, second, created_by="model")
+    assert db.neighbors(first)[0]["created_by"] == "import"
 
 
 def test_list_links_exposes_creator(db: db_module.LibraryDB) -> None:

@@ -404,6 +404,33 @@ class LibraryDB:
         ).fetchone()
         return dict(row) if row else None
 
+    def update_chapter(
+        self,
+        chapter_id: int,
+        *,
+        title: str | None = None,
+        summary: str | None = None,
+        raw_text: str | None = None,
+    ) -> None:
+        """更新章节内容并重建其 FTS 索引（Phase 2 封存时汇总原文用）。"""
+        fields: dict[str, Any] = {}
+        if title is not None:
+            fields["title"] = title
+        if summary is not None:
+            fields["summary"] = summary
+        if raw_text is not None:
+            fields["raw_text"] = raw_text
+            fields["char_count"] = len(raw_text)
+        if not fields:
+            return
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        self.conn.execute(
+            f"UPDATE chapters SET {assignments} WHERE id = ?",
+            list(fields.values()) + [chapter_id],
+        )
+        self._commit()
+        self.reindex_chapters([chapter_id])
+
     def list_chapters(self, book_id: int) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT * FROM chapters WHERE book_id = ? ORDER BY seq", (book_id,)
@@ -580,8 +607,9 @@ class LibraryDB:
     ) -> None:
         """建立/更新联想边。
 
-        `created_by` 记录**关联来源**（`user` / `model` / `import`）；
-        冲突更新时**保留原始来源**，不因模型再次触碰而覆盖用户手工建的边。
+        `created_by` 记录**关联来源**（`user` / `model` / `import`）。冲突更新的来源规则：
+        用户显式确认永远优先（`user` 可覆盖 `model`/`import`），而模型再次触碰
+        不会把用户或导入建立的边降级——即 "user 向上覆盖，model 向下不覆盖"。
         """
         if src_book_id == dst_book_id:
             raise ValueError("不允许建立指向自身的联想边")
@@ -594,7 +622,11 @@ class LibraryDB:
             " ON CONFLICT(src_book_id, dst_book_id, relation) DO UPDATE SET"
             "   weight = excluded.weight,"
             "   half_life_days = excluded.half_life_days,"
-            "   last_touched_at = excluded.last_touched_at",
+            "   last_touched_at = excluded.last_touched_at,"
+            "   created_by = CASE"
+            "     WHEN links.created_by = 'user' THEN 'user'"
+            "     WHEN excluded.created_by = 'user' THEN 'user'"
+            "     ELSE links.created_by END",
             (
                 src_book_id,
                 dst_book_id,
@@ -719,6 +751,33 @@ class LibraryDB:
         self._commit()
         return new_weight
 
+    def touch_link_between(
+        self,
+        book_a: int,
+        book_b: int,
+        delta: float = 0.02,
+        relation: str = "related",
+    ) -> float | None:
+        """刷新两本书之间**任意方向**的边的触达时间并微量加权。
+
+        关联边是有向的，但"又被用到了"这件事与方向无关，因此这里不区分 src/dst。
+        返回新权重；两书之间尚无该 relation 的边时返回 None。
+        """
+        row = self.conn.execute(
+            "SELECT id, weight FROM links WHERE relation = ? AND"
+            " ((src_book_id = ? AND dst_book_id = ?) OR (src_book_id = ? AND dst_book_id = ?))",
+            (relation, book_a, book_b, book_b, book_a),
+        ).fetchone()
+        if row is None:
+            return None
+        new_weight = max(0.0, min(1.0, float(row["weight"]) + float(delta)))
+        self.conn.execute(
+            "UPDATE links SET weight = ?, last_touched_at = ? WHERE id = ?",
+            (new_weight, to_iso(), row["id"]),
+        )
+        self._commit()
+        return new_weight
+
     # ------------------------------------------------------------ 逐轮消息
 
     def add_message(
@@ -763,6 +822,11 @@ class LibraryDB:
             (book_id,),
         ).fetchone()
         return int(row["nxt"])
+
+    def delete_message(self, message_id: int) -> None:
+        """删除单条消息（用于模型调用失败时回滚未完成的用户输入）。"""
+        self.conn.execute("DELETE FROM messages WHERE id = ?", (int(message_id),))
+        self._commit()
 
     def list_messages(
         self, book_id: int, limit: int | None = None, after_id: int = 0

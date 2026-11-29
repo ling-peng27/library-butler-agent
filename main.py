@@ -1,0 +1,367 @@
+"""Library-Butler Agent CLI 主入口（Phase 2）。
+
+启动：
+    python main.py
+    python main.py --no-vector    # 只用 BM25，跳过向量模型加载
+
+斜杠命令：
+    /close              手动封存当前书（Phase 3 复盘接口预留）
+    /books              查看书架
+    /memory             查看当前 L1 人设与档案卡
+    /rollback <id>      回滚 L1 到指定版本
+    /sleep              触发睡眠复盘（Phase 3 未实现，仅提示）
+    /help               命令列表
+    /exit               退出（自动封存未完成的书）
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:  # pragma: no cover
+        pass
+
+from rich.console import Console, Group  # noqa: E402
+from rich.markdown import Markdown  # noqa: E402
+from rich.panel import Panel  # noqa: E402
+from rich.table import Table  # noqa: E402
+from rich.text import Text  # noqa: E402
+
+from src.butler import Butler, CloseResult, TurnResult, build_butler  # noqa: E402
+from src.config import ConfigError, get_settings  # noqa: E402
+from src.db import LibraryDB  # noqa: E402
+from src.llm_client import LLMError  # noqa: E402
+
+console = Console()
+
+HELP_TEXT = """[bold]可用命令[/bold]
+  [cyan]/close[/cyan]            手动封存当前这本书
+  [cyan]/books[/cyan]            查看书架
+  [cyan]/memory[/cyan]           查看当前 L1 人设与档案卡
+  [cyan]/rollback <版本号>[/cyan] 回滚 L1 到指定版本
+  [cyan]/sleep[/cyan]            睡眠复盘（Phase 3 待实现）
+  [cyan]/help[/cyan]             显示本帮助
+  [cyan]/exit[/cyan]             退出（自动封存未完成的书）
+
+直接输入文字即可与管家对话；Ctrl+C 或 Ctrl+D 也能安全退出。"""
+
+ACTION_STYLE = {
+    "same_topic": ("同章继续", "dim"),
+    "new_chapter": ("新开一章（联想跃迁）", "yellow"),
+    "new_book": ("封存旧书 · 开新书", "magenta"),
+    "timeout_new_book": ("超时强制封存 · 开新书", "red"),
+}
+
+
+# ---------------------------------------------------------------- 渲染
+
+def print_banner(butler: Butler, vector_ready: bool) -> None:
+    settings = butler.settings
+    subtitle = (
+        f"CHAT=[cyan]{settings.chat_model}[/cyan]  "
+        f"LITE=[cyan]{settings.lite_model}[/cyan]  "
+        f"SLEEP=[cyan]{settings.sleep_model}[/cyan]\n"
+        f"向量检索={'[green]已启用[/green]' if vector_ready else '[yellow]降级为纯 BM25[/yellow]'}  "
+        f"召回预算={settings.recall_token_budget} tokens  "
+        f"换书阈值={settings.book_timeout_hours:g}h"
+    )
+    console.print(
+        Panel(
+            subtitle,
+            title="[bold]📚 图书馆管家[/bold]",
+            subtitle="输入内容开始对话，/help 查看命令",
+            border_style="cyan",
+        )
+    )
+
+
+def print_turn(result: TurnResult) -> None:
+    """打印一轮的轻量观察日志 + 管家回复。"""
+    label, style = ACTION_STYLE.get(result.action, (result.action, "dim"))
+    bits = [f"[{style}]▸ {label}[/{style}]", f"[dim]《{result.book_title}》第{result.chapter_seq}章[/dim]"]
+
+    if result.sealed_book_id is not None:
+        bits.append(f"[dim]已封存 book_id={result.sealed_book_id}[/dim]")
+    if result.degraded:
+        bits.append("[yellow]（话题判定降级，保守沿用当前章）[/yellow]")
+    console.print("  ".join(bits))
+    if result.reason:
+        console.print(f"  [dim]↳ {result.reason}[/dim]")
+
+    if result.recalled:
+        names = "、".join(dict.fromkeys(f"《{hit.book_title}》" for hit in result.recalled))
+        console.print(f"  [blue]🔍 参考了：[/blue]{names}")
+    else:
+        console.print("  [dim]🔍 本轮没有检索到相关历史[/dim]")
+
+    if result.tools:
+        called = "; ".join(tool.brief() for tool in result.tools)
+        console.print(f"  [green]🛠 工具：[/green]{called}")
+    if result.usage:
+        console.print(
+            f"  [dim]tokens: {result.usage.get('total_tokens', 0)}[/dim]"
+        )
+
+    console.print(
+        Panel(
+            Markdown(result.reply),
+            title="[bold green]管家[/bold green]",
+            border_style="green",
+            padding=(0, 1),
+        )
+    )
+
+
+def print_close(result: CloseResult | None) -> None:
+    if result is None:
+        console.print("[yellow]当前没有正在写的书。[/yellow]")
+        return
+    console.print(
+        Panel(
+            f"[bold]《{result.title}》[/bold] 已封存\n"
+            f"章节 {result.chapter_count} 个 · 原文 {result.char_count} 字\n"
+            f"[dim]摘要：{result.summary or '（暂无）'}[/dim]\n\n"
+            f"[dim]Phase 3 将在此基础上做章节整理、CBR 提炼与图谱复盘。[/dim]",
+            title="[bold]📕 合书封存[/bold]",
+            border_style="magenta",
+        )
+    )
+
+
+def print_shelf(books: list[dict]) -> None:
+    if not books:
+        console.print("[yellow]书架还是空的。[/yellow]")
+        return
+    table = Table(title="📚 书架", show_lines=False, header_style="bold cyan")
+    table.add_column("ID", justify="right", style="dim")
+    table.add_column("书名", overflow="fold")
+    table.add_column("状态", justify="center")
+    table.add_column("章数", justify="right")
+    table.add_column("重要度", justify="right")
+    table.add_column("更新时间", style="dim")
+    for book in books:
+        status = book.get("status", "")
+        status_text = "[green]open[/green]" if status == "open" else "[dim]sealed[/dim]"
+        table.add_row(
+            str(book["id"]),
+            book.get("title", ""),
+            status_text,
+            str(book.get("chapter_count", 0)),
+            f"{float(book.get('importance', 0)):.2f}",
+            (book.get("updated_at") or "")[:19].replace("T", " "),
+        )
+    console.print(table)
+
+
+def print_memory(view: dict) -> None:
+    persona = view["immutable_persona"]
+    strategies = view["evolving_strategies"] or "（暂无，随复盘逐步沉淀）"
+
+    body = Group(
+        Text.assemble(
+            ("当前版本 ", "bold"),
+            (f"v{view['version_id']}", "bold cyan"),
+            (f"   共 {view['total_versions']} 个版本", "dim"),
+        ),
+        Text(""),
+        Text("① 不可变基因（任何流程都不得改写）", style="bold cyan"),
+        Markdown(persona),
+        Text(""),
+        Text("② 客观事实档案", style="bold cyan"),
+        Text(_json_pretty(view["user_profile_card"]), style="dim"),
+        Text(""),
+        Text.assemble(
+            ("③ 动态默契策略  ", "bold cyan"),
+            (f"{view['strategy_chars']}/{view['strategy_limit']} 字", "dim"),
+        ),
+        Markdown(strategies),
+    )
+    console.print(Panel(body, title="[bold]🧠 L1 核心记忆[/bold]", border_style="blue"))
+
+
+def _json_pretty(value: object) -> str:
+    import json
+
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2)
+    except (TypeError, ValueError):  # pragma: no cover
+        return str(value)
+
+
+# ---------------------------------------------------------------- 命令
+
+def handle_sleep(butler: Butler) -> None:
+    """Phase 3 接口预留：模块不存在时平滑提示，不报错。"""
+    import importlib
+
+    try:
+        module = importlib.import_module("src.sleep_cycle")
+    except ImportError:
+        console.print(
+            Panel(
+                "睡眠复盘属于 [bold]Phase 3[/bold]，`src/sleep_cycle.py` 尚未实现。\n"
+                "当前封存的书已经安全落盘（`chapters.raw_text` 已固化），"
+                "等 Phase 3 上线后可直接对它们复盘，不需要重新整理。",
+                title="[yellow]💤 /sleep[/yellow]",
+                border_style="yellow",
+            )
+        )
+        return
+
+    runner = getattr(module, "run_sleep_cycle", None)
+    if runner is None:
+        console.print("[yellow]src.sleep_cycle 已存在但未提供 run_sleep_cycle()。[/yellow]")
+        return
+    try:
+        runner(butler.db, llm=butler.llm, settings=butler.settings)
+        console.print("[green]睡眠复盘完成。[/green]")
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]复盘失败：{exc}[/red]")
+
+
+def handle_rollback(butler: Butler, argument: str) -> None:
+    raw = (argument or "").strip()
+    if not raw.isdigit():
+        console.print("[yellow]用法：/rollback <version_id>（例如 /rollback 1）[/yellow]")
+        return
+    version_id = int(raw)
+    try:
+        new_version = butler.rollback_memory(version_id)
+    except ValueError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        return
+    view = butler.memory_view()
+    console.print(
+        f"[green]已回滚到 v{version_id}[/green]，并生成新版本 [bold]v{new_version}[/bold]。"
+        f"当前生效版本：v{view['version_id']}"
+    )
+
+
+def dispatch(butler: Butler, line: str) -> bool:
+    """处理斜杠命令。返回 False 表示要退出。"""
+    command, _, argument = line[1:].partition(" ")
+    command = command.strip().lower()
+
+    if command in ("exit", "quit", "q"):
+        return False
+    if command in ("help", "h", "?"):
+        console.print(HELP_TEXT)
+    elif command == "close":
+        print_close(butler.close_current_book())
+    elif command == "books":
+        print_shelf(butler.shelf())
+    elif command == "memory":
+        print_memory(butler.memory_view())
+    elif command == "rollback":
+        handle_rollback(butler, argument)
+    elif command == "sleep":
+        handle_sleep(butler)
+    else:
+        console.print(f"[yellow]未知命令 /{command}[/yellow]，输入 /help 查看可用命令。")
+    return True
+
+
+# ---------------------------------------------------------------- 主循环
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Library-Butler Agent")
+    parser.add_argument("--no-vector", action="store_true", help="跳过向量库，只用 BM25")
+    parser.add_argument("--db", default=None, help="覆盖数据库路径（调试用）")
+    args = parser.parse_args()
+
+    console.print()
+    try:
+        settings = get_settings()
+    except ConfigError as exc:
+        console.print(f"[red]配置错误：[/red]{exc}")
+        return 2
+
+    settings.ensure_data_dirs()
+    db = LibraryDB(args.db or settings.db_path)
+
+    store = None
+    vector_ready = False
+    if not args.no_vector:
+        try:
+            from src.vector_store import build_vector_store
+
+            with console.status("[dim]正在加载向量模型…[/dim]", spinner="dots"):
+                store = build_vector_store(settings)
+                # `available` 会真正触发模型加载；`is_ready` 在加载前恒为 False
+                vector_ready = bool(store.available)
+            if not vector_ready:
+                console.print(f"[yellow]向量库不可用，已降级为纯 BM25：{store.error}[/yellow]")
+                store = None
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[yellow]向量库初始化失败，已降级为纯 BM25：{exc}[/yellow]")
+            store = None
+            vector_ready = False
+
+    if args.no_vector:
+        butler = Butler(db=db, settings=settings, vector_store=None)
+    else:
+        butler = Butler(db=db, settings=settings, vector_store=store)
+
+    butler.ensure_l1()
+    view = butler.memory_view()
+    print_banner(butler, vector_ready=vector_ready)
+    console.print(
+        f"[dim]L1 版本 v{view['version_id']}（共 {view['total_versions']} 个）· "
+        f"数据目录 {settings.data_dir}[/dim]\n"
+    )
+
+    try:
+        while True:
+            try:
+                line = console.input("[bold cyan]你 ›[/bold cyan] ").strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print()
+                break
+
+            if not line:
+                continue
+            if line.startswith("/"):
+                if not dispatch(butler, line):
+                    break
+                continue
+
+            try:
+                with console.status("[dim]管家在想…[/dim]", spinner="dots"):
+                    result = butler.respond(line)
+            except LLMError as exc:
+                console.print(f"[red]模型调用失败：[/red]{exc}")
+                console.print("[dim]这一轮已回滚，没有污染记忆。可以重试或先 /exit。[/dim]")
+                continue
+            except KeyboardInterrupt:
+                console.print("\n[yellow]已中断本轮。[/yellow]")
+                continue
+
+            print_turn(result)
+            console.print()
+
+    finally:
+        pending = butler.current_book_id
+        if pending is not None:
+            closed = butler.close_current_book()
+            if closed is not None:
+                console.print(
+                    f"[dim]退出前自动封存《{closed.title}》"
+                    f"（{closed.chapter_count} 章 / {closed.char_count} 字）[/dim]"
+                )
+        db.close()
+        console.print("[dim]再见。[/dim]")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

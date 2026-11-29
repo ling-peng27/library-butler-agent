@@ -124,15 +124,54 @@ LITE_MODEL=qwen-plus   # qwen-turbo 在本账号 429
 
 `scripts/smoke_models.py` 会自动识别 429 并给出诊断提示。
 
-## 5. 目录结构
+## 5. 开始对话（Phase 2）
+
+```powershell
+python main.py              # 完整模式（加载本地 bge 向量模型）
+python main.py --no-vector   # 只用 BM25，启动更快
+python main.py --db data/other.db   # 指定数据库（调试/多档案）
+```
+
+启动后会看到模型与检索状态。每轮对话下方会打印轻量观察日志：
+
+```
+▸ 新开一章（联想跃迁）  《你好，我最近老是睡不着…》第2章
+  ↳ 从睡眠延伸到白天焦虑
+  🔍 参考了：《失眠记录》
+  🛠 工具：open_book(book_id=3)
+  tokens: 1523
+```
+
+### 斜杠命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `/close` | 手动封存当前书（原文快照固化进 `chapters.raw_text`，并刷新 FTS/向量） |
+| `/books` | 查看书架（ID / 书名 / 状态 / 章数 / 重要度） |
+| `/memory` | 查看当前 L1 三区：不可变基因、客观事实档案、动态默契策略 |
+| `/rollback <id>` | 回滚 L1 到指定版本（回滚本身也会新增一条版本快照） |
+| `/sleep` | 睡眠复盘（Phase 3 未实现，只给提示，不报错） |
+| `/help` | 命令列表 |
+| `/exit` | 退出（退出前自动封存未完成的书） |
+
+### 对话行为说明
+
+- **动态成书**：超过 `BOOK_TIMEOUT_HOURS`（默认 2h）自动封存换书；否则由 `LITE_MODEL` 判三分支
+  `same_topic / new_chapter / new_book`，判定失败自动降级为 `same_topic`。
+- **记忆只能来自召回或翻书**：召回为空时人格会强制它"当作第一次听说"，避免编造回忆。
+- **工具自主触发**：`open_book`（翻原文）、`search_library`（二次搜库），不需要时不会调用。
+
+## 6. 目录结构
 
 ```text
+main.py                # CLI 主入口（Phase 2）
 src/
 ├── config.py        # Settings：.env → 模型分层、检索参数、路径
 ├── db.py            # SQLite + FTS5（jieba 分词），books/chapters/links/messages/core_memory_versions
 ├── vector_store.py  # ChromaDB + bge-small-zh-v1.5（惰性导入，可降级）
 ├── llm_client.py    # openai SDK 封装：chat / chat_json / chat_with_tools
-└── retriever.py     # BM25 + 向量 RRF 融合 + 双向加权图扩散
+├── retriever.py     # BM25 + 向量 RRF 融合 + 双向加权图扩散
+└── butler.py        # Phase 2：L1 三区 / 动态召回 / 工具调用 / 动态成书
 scripts/
 ├── smoke_test.py      # Phase 1 离线/联调自检
 ├── smoke_models.py    # 逐角色真实调用百炼（chat + JSON）
@@ -145,7 +184,7 @@ data/                  # 运行期数据（已 gitignore）
 └── models/bge-small-zh-v1.5/
 ```
 
-## 6. 快速自检
+## 7. 快速自检
 
 ```powershell
 python -c "from src.config import get_settings; s=get_settings(); print(s.chat_model, s.llm_base_url)"

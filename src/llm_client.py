@@ -83,6 +83,8 @@ class LLMResult:
     usage: dict[str, int] = field(default_factory=dict)
     messages: list[dict[str, Any]] | None = None
     raw: Any = None
+    #: 本轮全部的工具调用（跨多轮累计，`tool_calls` 只保留最后一轮）
+    tool_trace: list[ToolCall] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         return bool(self.text) or bool(self.tool_calls)
@@ -354,6 +356,7 @@ class LLMClient:
         model = self.resolve_model(role)
         payload = [dict(message) for message in messages]
         usage_total: dict[str, int] = {}
+        trace: list[ToolCall] = []
 
         for _ in range(max(1, int(max_rounds))):
             response = self._create(
@@ -371,7 +374,10 @@ class LLMClient:
             if not result.tool_calls:
                 result.usage = usage_total
                 result.messages = payload
+                result.tool_trace = trace
                 return result
+
+            trace.extend(result.tool_calls)
 
             # assistant 消息必须原样回填（含 tool_calls），否则下一轮会 400
             payload.append(

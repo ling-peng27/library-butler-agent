@@ -1,22 +1,33 @@
-# Phase 1 依赖：LLM 走阿里云百炼 OpenAI 兼容接口
+# 图书馆管家 · Library-Butler Agent
+# Python 3.10+（实测 3.14.7）
+
+# ---------- LLM（阿里云百炼 OpenAI 兼容接口）----------
 openai>=1.55.0
 python-dotenv>=1.0.0
 pydantic>=2.7.0
 
-# 中文分词与本地检索
+# ---------- 中文分词与本地检索 ----------
 jieba>=0.42.1
 
-# 向量检索（已实测：chromadb 1.5.9 / sentence-transformers 6.3.0 / torch 2.15.0 / Python 3.14）
-# 首次运行会下载 bge-small-zh-v1.5（约 95MB），国内可设 HF_ENDPOINT=https://hf-mirror.com
+# ---------- 向量检索 ----------
+# 实测：chromadb 1.5.9 / sentence-transformers 6.3.0 / torch 2.15.0 / Python 3.14
+# 首次运行需 bge-small-zh-v1.5（约 96MB）；国内建议用 scripts/fetch_bge_model.py 从魔搭拉取
 chromadb>=1.0.0
 sentence-transformers>=3.0.0
 torch>=2.2.0
 
-# CLI 美化（Phase 2 起使用）
+# ---------- CLI 美化 ----------
 rich>=13.7.0
 
-# 测试
+# ---------- Web 可视化（Phase 5）----------
+# plotly 7.2 / networkx 3.7 / streamlit 1.67 实测可用
+# 星图用 plotly 做交互渲染（纯离线，不依赖 CDN），networkx 只负责力导向布局
+streamlit>=1.32.0
+plotly>=5.18.0
+networkx>=3.1
+
+# ---------- 测试 ----------
 pytest>=8.0.0
 
-# 冒烟脚本用到的数值校验
+# ---------- 冒烟脚本的数值校验 ----------
 numpy>=1.26.0

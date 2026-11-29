@@ -371,7 +371,7 @@ CREATE VIRTUAL TABLE books_fts    USING fts5(seg_text);
 | **Phase 2** | 管家对话层 + CLI | `butler.py` `main.py`（`/close` `/books` `/memory` `/rollback` `/sleep` `/exit`） | 多轮对话、按需翻书、超时自动封存 ✅ **已完成（157 项测试通过）** → 规范见 §9.1 |
 | Phase 3 | 睡眠复盘与图谱演化 | `sleep_cycle.py`、书内章节整理、权重复盘、L1 微调 | 封存后台作业产出章节摘要与边权更新 ✅ **已完成（202 项测试通过）** → 规范见 §9.2 |
 | Phase 4 | 冷启动导入与 CBR 判例索引 | `importer.py`、判例提炼与触发提醒 | 历史对话批量入库，症状命中能主动提醒 ✅ **已完成（261 项测试通过）** → 规范见 §9.3 |
-| Phase 5 | 可选 Web UI | Streamlit/FastAPI | 可浏览书架、图谱与档案卡 |
+| Phase 5 | 可视化与人工调控 | `web_app.py` `backup.py` 启动脚本 | 4 个页面可用、可删书/建边/改档案、启动自动备份 ✅ **已完成** → 规范见 §9.4 |
 
 ### Phase 1 验收标准（本次交付）
 1. `src/config.py`：从 `.env` 读取 `LLM_API_KEY`、`LLM_BASE_URL`、`CHAT_MODEL`、`SLEEP_MODEL`、`LITE_MODEL`；缺项报错；单例可重置（便于测试）。
@@ -577,3 +577,83 @@ L1 是**每轮都注入**的常驻上下文，必须严格分区，禁止混装�
   import 边数、CBR 提炼清单、L1 版本变化。
 - 注意：`--db` 指定别的库时，向量目录会切到 `<db>.chroma`，
   避免不同库的 `chapter_id` 在同一个 Chroma 集合里互相覆盖。
+
+---
+
+### 9.4 Phase 5：可视化与人工调控
+
+Phase 5 的目标是把已经跑通的四个阶段**变成可以看、可以改、可以放心交出去**的成品。
+一条贯穿全阶段的原则：**真实数据只读优先，任何写操作都要可回滚、可审计**。
+
+#### 9.4.1 数据治理接口（`db.py`）
+
+| 接口 | 语义 |
+| --- | --- |
+| `delete_book(book_id)` | **彻底删除**一本书及其全部衍生数据，不留孤儿 |
+| `link_books(a, b, weight, created_by='user')` | 人工建立/更新关联边 |
+| `sever_link_by_id(link_id)` / `unsever_link_by_id(link_id)` | 按边 id 手动断链 / 恢复 |
+| `update_profile_card(card, reason)` | 人工编辑客观事实档案（走快照） |
+| `update_strategies(text, reason)` | 人工编辑策略（走快照 + 800 字硬校验） |
+
+**`delete_book` 的清理范围**（必须全部完成，顺序固定）：
+
+1. `messages`（`ON DELETE CASCADE`，但显式删除更可控）
+2. `links`（任何方向的边：`src` 或 `dst` 命中都要删）
+3. `chapters` 行 → 收集 `chapter_id` 列表
+4. `chapters_fts` / `books_fts` 中对应 rowid
+5. `import_progress.book_id` 置空（保留导入历史，避免重跑时重复导入同一文件）
+6. `books` 行
+7. **ChromaDB** 中这些 `chapter_id` 的向量（这一步在事务外，失败要单独记录）
+
+删除前必须**先算清影响面**（`describe_book_deletion`），CLI/Web 都要二次确认。
+
+#### 9.4.2 人工编辑的版本语义
+
+- 人工编辑与自动复盘**共用同一套快照机制**：改完立即 `snapshot_core_memory`，`change_reason` 标注 `manual:` 前缀。
+- 历史版本**只增不删**，`/rollback` 对人工编辑同样有效——这就是"敢让人改"的底气。
+- `evolving_strategies` 仍然受 `STRATEGY_MAX_CHARS`（800）硬约束，超限在写入处拒绝。
+
+#### 9.4.3 Web 界面（`web_app.py`，Streamlit）
+
+| 页面 | 职责 |
+| --- | --- |
+| 💬 伴生对话室 | 左栏对话（显示当前书名/章号、手动封存+复盘按钮）；右栏实时透视：本轮召回书籍与得分、Tool 调用、是否命中 CBR |
+| 🕸️ 认知关联星图 | `plotly` 力导向图 + `networkx` 布局；按边权/来源筛选、隐藏断链、悬停看摘要、点选看详情 |
+| 📚 书架 & ⚡ CBR 墙 | 搜索/筛选 91 本藏书；整书摘要 → 各章摘要 → 原文逐层下钻；单本重跑复盘 / 彻底删除 |
+| 🧠 管家大脑 | `immutable_persona` 只读；档案卡与策略可编辑（实时 `xxx/800`）；版本历史 + 一键回滚；手动建边/断链面板 |
+
+工程约束：
+
+- `@st.cache_resource` 缓存 `Settings` / `LibraryDB` / `VectorStore` / `Retriever` / `Butler`，
+  避免每次点击重新加载 96MB 的 bge 模型。
+- 图谱**纯离线渲染**：`plotly` 输出 HTML/JS，不依赖 CDN；`networkx` 只做布局计算。
+- 所有写操作后调用 `st.rerun()` 刷新，并用 `st.toast` / `st.success` 给出明确反馈。
+- 危险操作（删书）必须勾选确认，且先展示影响面。
+
+#### 9.4.4 安全滚动备份
+
+- 用 `sqlite3.Connection.backup()`（Online Backup API）而非文件拷贝——
+  WAL 模式下直接 copy `.db` 可能丢掉还在 `-wal` 里的最新事务。
+- 落盘：`data/backups/library_YYYYMMDD_HHMMSS_<tag>.db`；重名自动加序号，**绝不覆盖**。
+- 滚动保留最近 `KEEP=5` 份，更旧的自动清理。
+- `data/backups/` 必须在 `.gitignore` 中（`data/` 整目录已被忽略）。
+- 备份失败**不得阻断启动**，只打印原因。
+
+#### 9.4.5 一键启动
+
+| 脚本 | 行为 |
+| --- | --- |
+| `start_web.bat` | 切到脚本所在目录 → 自动备份 → 启动 Streamlit 并自动开浏览器 |
+| `start_cli.bat` | 切到脚本所在目录 → 自动备份 → 启动 `main.py` |
+
+两个脚本都要处理**项目路径含空格**（本项目就是 `<项目目录>`）：
+统一用 `cd /d "%~dp0"` + 变量加引号，Python 用 `python`（回退 `py -3`）。
+
+#### 9.4.6 测试隔离铁律
+
+真实库（91 本 / 333 章 / 246 边 / 71 CBR）**只读**。所有测试：
+
+- 一律 `tmp_path` 或 `:memory:` 建库；
+- 向量库测试用假 store 或临时目录；
+- 涉及真实路径的用例必须显式 `pytest.skip` 而非执行；
+- 备份测试在 `tmp_path` 造库再备份，绝不指向 `data/library.db`。

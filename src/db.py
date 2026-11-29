@@ -360,6 +360,108 @@ class LibraryDB:
             fields["summary"] = summary
         self.update_book(book_id, **fields)
 
+    # ------------------------------------------------------------ 删除（Phase 5）
+
+    def describe_book_deletion(self, book_id: int) -> dict[str, Any]:
+        """删除前的影响面审计（CLI/Web 二次确认用）。"""
+        book = self.get_book(int(book_id))
+        if book is None:
+            return {"exists": False, "book_id": int(book_id)}
+        chapters = self.conn.execute(
+            "SELECT id FROM chapters WHERE book_id = ?", (int(book_id),)
+        ).fetchall()
+        chapter_ids = [int(row["id"]) for row in chapters]
+        links = self.conn.execute(
+            "SELECT id FROM links WHERE src_book_id = ? OR dst_book_id = ?",
+            (int(book_id), int(book_id)),
+        ).fetchall()
+        messages = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM messages WHERE book_id = ?", (int(book_id),)
+        ).fetchone()["n"]
+        return {
+            "exists": True,
+            "book_id": int(book_id),
+            "title": book.get("title", ""),
+            "status": book.get("status", ""),
+            "has_cbr": bool(book.get("cbr")),
+            "chapters": len(chapter_ids),
+            "chapter_ids": chapter_ids,
+            "links": len(links),
+            "messages": int(messages),
+            "imported": bool(
+                self.conn.execute(
+                    "SELECT 1 FROM import_progress WHERE book_id = ? LIMIT 1",
+                    (int(book_id),),
+                ).fetchone()
+            ),
+        }
+
+    def delete_book(self, book_id: int, keep_import_progress: bool = True) -> dict[str, Any]:
+        """**彻底删除**一本书及其全部衍生数据。
+
+        清理范围（DESIGN.md §9.4.1）：messages → links → chapters → FTS →
+        import_progress 指针 → books。ChromaDB 向量不在事务内，
+        由调用方用返回的 `chapter_ids` 清理（见 `delete_book_vectors`）。
+
+        返回影响面 dict，含 `chapter_ids` 供向量清理使用。
+        """
+        report = self.describe_book_deletion(book_id)
+        if not report.get("exists"):
+            return report
+
+        book_id = int(book_id)
+        with self.batch():
+            self.conn.execute("DELETE FROM messages WHERE book_id = ?", (book_id,))
+            self.conn.execute(
+                "DELETE FROM links WHERE src_book_id = ? OR dst_book_id = ?",
+                (book_id, book_id),
+            )
+            for chapter_id in report["chapter_ids"]:
+                self.conn.execute("DELETE FROM chapters_fts WHERE rowid = ?", (chapter_id,))
+            self.conn.execute("DELETE FROM chapters WHERE book_id = ?", (book_id,))
+            self.conn.execute("DELETE FROM books_fts WHERE rowid = ?", (book_id,))
+            if keep_import_progress:
+                # 保留导入历史（book_id 置空），这样重跑 /import 不会重复导入同一文件
+                self.conn.execute(
+                    "UPDATE import_progress SET book_id = NULL WHERE book_id = ?", (book_id,)
+                )
+            else:
+                self.conn.execute("DELETE FROM import_progress WHERE book_id = ?", (book_id,))
+            self.conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
+
+        report["deleted"] = True
+        return report
+
+    def delete_book_vectors(self, vector_store: Any, chapter_ids: Iterable[int]) -> int:
+        """从 ChromaDB 删除对应章节向量。失败只返回 0，不抛异常。"""
+        ids = [int(cid) for cid in chapter_ids]
+        if not ids or vector_store is None:
+            return 0
+        try:
+            vector_store.delete(ids)
+            return len(ids)
+        except Exception:  # noqa: BLE001 - 向量清理失败不应让删书失败
+            return 0
+
+    def count_orphan_vectors(self, vector_store: Any) -> list[int]:
+        """找出 ChromaDB 里已经没有对应章节的孤儿向量 id。"""
+        if vector_store is None:
+            return []
+        try:
+            if not getattr(vector_store, "available", False):
+                return []
+            ids = [int(item) for item in vector_store._collection.get(include=[])["ids"]]
+        except Exception:  # noqa: BLE001
+            return []
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"SELECT id FROM chapters WHERE id IN ({placeholders})", ids
+        ).fetchall()
+        alive = {int(row["id"]) for row in rows}
+        return [item for item in ids if item not in alive]
+
     def mark_book_reviewed(self, book_id: int, when: str | None = None) -> None:
         """标记该书已完成睡眠复盘（Phase 3），用于 /sleep 跳过与重跑判断。"""
         self.conn.execute(
@@ -795,6 +897,124 @@ class LibraryDB:
         self._commit()
         return new_weight
 
+    # ------------------------------------------------------------ 人工调控（Phase 5）
+
+    def link_books(
+        self,
+        src_book_id: int,
+        dst_book_id: int,
+        weight: float = 0.8,
+        relation: str = "related",
+    ) -> dict[str, Any]:
+        """人工建立/更新两本书的关联边，来源标记为 `user`。
+
+        人工建边会**复活**已断链的边（用户说它有关，就有关）。
+        """
+        self.upsert_link(
+            int(src_book_id),
+            int(dst_book_id),
+            weight=float(weight),
+            relation=relation,
+            half_life_days=90.0,
+            created_by="user",
+        )
+        link = self.get_link_between(int(src_book_id), int(dst_book_id), relation=relation)
+        if link is not None:
+            self.set_link_metrics(int(link["id"]), is_severed=False, ineffective_count=0)
+            link = self.get_link_between(int(src_book_id), int(dst_book_id), relation=relation)
+        return link or {}
+
+    def sever_link_by_id(self, link_id: int) -> bool:
+        """按边 id 手动断链。"""
+        row = self.conn.execute(
+            "SELECT id FROM links WHERE id = ?", (int(link_id),)
+        ).fetchone()
+        if row is None:
+            return False
+        self.set_link_metrics(int(link_id), is_severed=True)
+        return True
+
+    def unsever_link_by_id(self, link_id: int) -> bool:
+        """按边 id 手动恢复（复活）断链。"""
+        row = self.conn.execute(
+            "SELECT id, is_severed FROM links WHERE id = ?", (int(link_id),)
+        ).fetchone()
+        if row is None:
+            return False
+        self.set_link_metrics(int(link_id), is_severed=False, ineffective_count=0)
+        return True
+
+    def set_link_weight_by_id(self, link_id: int, weight: float) -> dict[str, Any] | None:
+        """按边 id 直接设定权重（人工微调）。"""
+        return self.set_link_metrics(int(link_id), weight=float(weight))
+
+    def delete_link(self, link_id: int) -> bool:
+        """物理删除一条边（彻底移除，非断链）。"""
+        cur = self.conn.execute("DELETE FROM links WHERE id = ?", (int(link_id),))
+        self._commit()
+        return cur.rowcount > 0
+
+    def graph_view(
+        self, include_severed: bool = False, min_weight: float = 0.0
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """给可视化用的图数据：返回 `(nodes, edges)`。
+
+        节点只含一次查询所需的字段，边带来源与断链状态。
+        """
+        books = self.conn.execute(
+            "SELECT id, title, topic, summary, status, importance, cbr_json,"
+            " created_at, sealed_at FROM books ORDER BY id"
+        ).fetchall()
+        nodes: list[dict[str, Any]] = []
+        valid_ids: set[int] = set()
+        for row in books:
+            book = dict(row)
+            valid_ids.add(int(book["id"]))
+            cbr = None
+            if book.get("cbr_json"):
+                try:
+                    cbr = json.loads(book["cbr_json"])
+                except (json.JSONDecodeError, TypeError):
+                    cbr = None
+            nodes.append(
+                {
+                    "id": int(book["id"]),
+                    "title": book.get("title") or f"#{book['id']}",
+                    "topic": book.get("topic") or "",
+                    "summary": book.get("summary") or "",
+                    "status": book.get("status") or "",
+                    "importance": float(book.get("importance") or 0.5),
+                    "has_cbr": bool(cbr),
+                    "cbr_domain": (cbr or {}).get("cbr_domain", ""),
+                }
+            )
+
+        sql = "SELECT * FROM links WHERE weight >= ?"
+        params: list[Any] = [float(min_weight)]
+        if not include_severed:
+            sql += " AND is_severed = 0"
+        sql += " ORDER BY weight DESC"
+
+        edges: list[dict[str, Any]] = []
+        for row in self.conn.execute(sql, params).fetchall():
+            link = dict(row)
+            src, dst = int(link["src_book_id"]), int(link["dst_book_id"])
+            if src not in valid_ids or dst not in valid_ids:
+                continue
+            edges.append(
+                {
+                    "id": int(link["id"]),
+                    "source": src,
+                    "target": dst,
+                    "weight": float(link["weight"]),
+                    "created_by": link.get("created_by") or "model",
+                    "is_severed": bool(link.get("is_severed")),
+                    "relation": link.get("relation") or "related",
+                    "last_touched_at": link.get("last_touched_at") or "",
+                }
+            )
+        return nodes, edges
+
     def touch_link_between(
         self,
         book_a: int,
@@ -1050,6 +1270,38 @@ class LibraryDB:
             evolving_strategies=target["evolving_strategies"],
             change_reason=f"rollback to v{version_id}",
             source_book_id=target["source_book_id"],
+        )
+
+    def update_profile_card(
+        self, card: Mapping[str, Any] | str, reason: str = "manual: 编辑档案卡"
+    ) -> int:
+        """人工编辑客观事实档案卡，**追加新版本**（不覆盖历史）。
+
+        `immutable_persona` 与现有策略保持不变。
+        """
+        current = self.current_core_memory()
+        return self.snapshot_core_memory(
+            immutable_persona=current.get("immutable_persona") or "",
+            user_profile_card=card,
+            evolving_strategies=current.get("evolving_strategies") or "",
+            change_reason=reason,
+            source_book_id=None,
+        )
+
+    def update_strategies(
+        self, strategies: str, reason: str = "manual: 编辑策略"
+    ) -> int:
+        """人工编辑 `evolving_strategies`，**追加新版本**并受 800 字硬约束。
+
+        超限时抛 `ValueError`（由 `snapshot_core_memory` 拦截），历史版本不动。
+        """
+        current = self.current_core_memory()
+        return self.snapshot_core_memory(
+            immutable_persona=current.get("immutable_persona") or "",
+            user_profile_card=current.get("user_profile_card") or {},
+            evolving_strategies=strategies,
+            change_reason=reason,
+            source_book_id=None,
         )
 
     # ------------------------------------------------------------ 档案卡

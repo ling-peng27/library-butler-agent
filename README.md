@@ -1,39 +1,259 @@
-# Library-Butler Agent（类图书馆记忆架构）
+# 📚 图书馆管家 · Library-Butler Agent
 
-一个把长期对话当作「书籍」来管理的个人认知伴生 Agent。
-完整设计见 [DESIGN.md](DESIGN.md)。
+> 把长期对话当作「书籍」来管理的个人认知伴生 Agent。
+> 解决大模型长期对话中的**上下文长度限制**与**记忆断层**问题。
 
-- LLM：**阿里云百炼**，通过官方 `openai` SDK + OpenAI 兼容端点调用（不再使用 google-genai）
-- 存储：SQLite（FTS5 / BM25）+ ChromaDB（本地 bge 向量）
-- 当前进度：**Phase 1 已完成**（配置 / 存储 / 向量 / LLM 接入 / 混合检索 + 单元测试）
+<p>
+<img alt="python" src="https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white">
+<img alt="llm" src="https://img.shields.io/badge/LLM-阿里云百炼-FF6A00">
+<img alt="ui" src="https://img.shields.io/badge/UI-Streamlit-FF4B4B?logo=streamlit&logoColor=white">
+<img alt="tests" src="https://img.shields.io/badge/tests-324%20passed-brightgreen">
+</p>
 
-## 1. 环境准备
+---
 
-```powershell
-# 建议使用虚拟环境
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+## 一、设计理念
+
+### 1.1 图书馆隐喻
+
+传统 AI 助手把历史对话塞进一个越来越长的上下文窗口，最终必然溢出、被截断、或变得又贵又慢。
+本项目换了一个隐喻：**把记忆做成一座图书馆**。
+
+| 隐喻 | 技术实体 | 说明 |
+| --- | --- | --- |
+| 📖 **一本书** | `books` 一行 | 一段围绕核心主题的完整对话 |
+| 📑 **一章** | `chapters` 一行 | 书内按思维推进切分的段落，分「摘要层」与「原文层」 |
+| 🔗 **联想边** | `links` 一行 | 书与书之间带方向、强度和**时间衰减**的关联 |
+| 🏷️ **书脊标签** | `books.cbr_json` | 高价值复盘的「触发症状 + 核心公理」判例索引 |
+| 🗂️ **档案卡** | `core_memory_versions` | 管家的 L1 核心记忆（人格 + 用户档案 + 默契策略） |
+| 🧑‍💼 **管家** | `butler.py` | 每轮动态检索、按需翻书、决定要不要开新书 |
+
+### 1.2 抗情绪污染
+
+大多数"记忆型 AI"有一个隐蔽风险：**长期陪伴会让人格被用户的负面情绪逐渐同化**，
+最后变成一个只会共沉溺的应声虫。
+
+本项目用 **L1 三区结构**隔离这个问题：
+
+| 分区 | 可变性 | 作用 |
+| --- | --- | --- |
+| `immutable_persona` | ❌ **永不可变** | 第二视角倾听者 / 优先答好当前问题 / 新旧冲突转成长洞察 / 面对长期负面情绪只优化引导策略 |
+| `user_profile_card` | ✅ 可微调 | 客观事实档案（职业、居住地、长期关注的问题、目标、禁忌） |
+| `evolving_strategies` | ✅ 可微调（≤800 字） | 从复盘中沉淀的引导打法 |
+
+自动复盘只能改后两区；人工编辑、`/rollback`、Web 界面同样**碰不到**基因区。
+
+### 1.3 记忆不许编造
+
+召回为空时，系统会明确告诉模型"你对这件事没有任何记忆"，并在人格里写死约束：
+不得声称"我记得你提过"，不得虚构对方的职业、公司、家人或经历。
+
+---
+
+## 二、系统架构
+
+```mermaid
+flowchart TB
+    subgraph UI["交互层"]
+        CLI["main.py<br/>CLI 对话"]
+        WEB["web_app.py<br/>Streamlit 可视化"]
+        BAT["start_web.bat / start_cli.bat<br/>一键启动 + 自动备份"]
+    end
+
+    subgraph CORE["核心层"]
+        BUTLER["butler.py<br/>L1 组装 / 动态召回 / 工具调用 / 动态成书"]
+        RETRIEVER["retriever.py<br/>BM25 + 向量 RRF 融合 + 图扩散"]
+        SLEEP["sleep_cycle.py<br/>四步睡眠复盘"]
+        IMPORTER["importer.py<br/>Markdown 批量导入 + 断点续传"]
+        PERSONA["persona.py<br/>不可变基因 + 初始化引导"]
+    end
+
+    subgraph INFRA["基础设施层"]
+        LLM["llm_client.py<br/>openai SDK → 百炼兼容端点"]
+        DB["db.py<br/>SQLite + FTS5 + 批量事务"]
+        VEC["vector_store.py<br/>ChromaDB + bge-small-zh"]
+        BACKUP["backup.py<br/>SQLite Online Backup"]
+    end
+
+    subgraph DATA["数据层"]
+        SQLITE[("data/library.db<br/>books / chapters / links<br/>messages / profile")]
+        CHROMA[("data/chroma_db/<br/>512 维章节向量")]
+        MDB["data/models/<br/>bge-small-zh-v1.5"]
+        BAK[("data/backups/<br/>滚动 5 份")]
+    end
+
+    CLI --> BUTLER
+    WEB --> BUTLER
+    BAT --> BACKUP
+    BAT --> WEB
+    BAT --> CLI
+
+    BUTLER --> PERSONA
+    BUTLER --> RETRIEVER
+    BUTLER --> LLM
+    BUTLER -.封存后触发.-> SLEEP
+    RETRIEVER --> DB
+    RETRIEVER --> VEC
+    SLEEP --> LLM
+    SLEEP --> DB
+    SLEEP --> VEC
+    IMPORTER --> LLM
+    IMPORTER --> DB
+    IMPORTER --> VEC
+
+    DB --> SQLITE
+    VEC --> CHROMA
+    VEC --> MDB
+    BACKUP --> SQLITE
+    BACKUP --> BAK
 ```
 
-安装依赖（`chromadb` / `sentence-transformers` 体积较大，见下方「最小可行集」）：
+### 2.1 一轮对话的完整链路
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant B as Butler
+    participant L as LITE_MODEL
+    participant R as Retriever
+    participant C as CHAT_MODEL
+    participant D as SQLite / Chroma
+
+    U->>B: 输入一句话
+    B->>B: 检查当前 open 书是否超时(2h)
+    alt 超时
+        B->>D: 封存旧书 → 触发睡眠复盘
+    else 未超时
+        B->>L: 三分类判定话题关系
+        L-->>B: same_topic / new_chapter / new_book
+        Note over B,L: LITE 失败 → 保守降级为 same_topic
+    end
+    B->>R: 混合检索(BM25 + 向量 + 图扩散)
+    R-->>B: 命中列表
+    B->>B: fit_budget 压到 2000 tokens<br/>+ 检查 CBR 判例命中
+    B->>D: 落盘 user 消息
+    B->>C: L1 + 召回区 + 历史 + tools
+    loop 工具调用（最多 6 轮）
+        C-->>B: tool_calls
+        B->>D: open_book / search_library
+        B->>C: 回填 tool 结果
+    end
+    C-->>B: 最终回复
+    B->>D: 落盘 assistant + tool + 切分元数据<br/>刷新被引书的 links.last_touched_at
+    B-->>U: 回复 + 轻量观察日志
+```
+
+---
+
+## 三、核心机制
+
+### 3.1 混合检索 + 双向加权图扩散
+
+```mermaid
+flowchart LR
+    Q["用户输入"] --> BM25["BM25<br/>SQLite FTS5 + jieba"]
+    Q --> VEC["向量召回<br/>bge-small-zh 512d"]
+    BM25 --> RRF["RRF 融合<br/>Σ 1/(60+rank)"]
+    VEC --> RRF
+    RRF --> GRAPH["图扩散<br/>双向 × 衰减 × damping^hop"]
+    GRAPH --> BUDGET["预算裁剪<br/>≤2000 tokens"]
+    BUDGET --> OUT["注入上下文"]
+```
+
+- **双路召回**，用 Reciprocal Rank Fusion 融合，避免单路偏科。
+- **图扩散**在书维度做：正向边 ×1.0，反向边 ×0.6，边权按半衰期衰减，多跳再乘 `damping^hop`。
+- **断链过滤**：`is_severed=1` 的边不参与扩散，但数据保留作为"曾经关联过"的证据。
+- **预算硬约束**：超 2000 tokens 时按分数从低到高丢，优先丢"只有书级摘要"的命中。
+
+### 3.2 睡眠复盘四步流水线
+
+```mermaid
+flowchart TB
+    S["书封存"] --> W["Web / CLI 触发复盘"]
+    W --> P1["① 章节双层摘要<br/>SLEEP_MODEL 重写标题与摘要<br/>同步 FTS + ChromaDB"]
+    P1 --> P2["② CBR 判例提炼<br/>domain / trigger_symptoms / core_axiom<br/>置信度 < 0.5 不入库"]
+    P2 --> P3["③ 关联边重算<br/>被引书帮助度打分<br/>连续无效 → is_severed=1"]
+    P3 --> P4["④ L1 增量微调<br/>档案卡合并 + 策略去重压缩 ≤800 字<br/>每次追加版本快照"]
+    P4 --> R["reviewed_at 标记（幂等，可 --force 重跑）"]
+```
+
+**关于 ③ 的一个细节**：`created_by='user'` 的边享受 **2 倍容错**——
+用户手工确认过的关联，不会因为几次"没帮上忙"就被自动切断。
+
+### 3.3 CBR 判例：从"记事"到"提醒"
+
+```mermaid
+flowchart LR
+    A["对话里出现<br/>可复用的困境应对"] --> B["复盘提炼判例"]
+    B --> C["cbr_json<br/>领域/症状/公理"]
+    C --> D{"下次对话<br/>召回命中?"}
+    D -->|是| E["System Prompt 注入<br/>⚡ 判例命中卡片"]
+    D -->|否| F["静默"]
+    E --> G["要求：结合眼前具体事点醒<br/>禁止背诵抽象法条"]
+```
+
+### 3.4 冷启动导入：100 万 Token 怎么不烧钱
+
+```mermaid
+flowchart TB
+    MD[".md 历史记录<br/>单文件 / 文件夹递归"] --> PARSE["结构切分<br/># ## 标题 / --- 分隔线 / 角色前缀"]
+    PARSE --> SEM{"边界缺失?"}
+    SEM -->|是| BGE["本地 bge 语义断崖<br/>相邻相似度 < 0.35 即切"]
+    SEM -->|否| NOISE
+    BGE --> NOISE["噪声过滤<br/>< 150 字直接丢弃"]
+    NOISE --> HASH["block_hash = sha256(路径+正文)"]
+    HASH --> DONE{"import_progress<br/>已导入?"}
+    DONE -->|是| SKIP["跳过，零 Token"]
+    DONE -->|否| LLM["CHAT_MODEL 串行<br/>摘要 + CBR（≥500 字才提炼）"]
+    LLM --> SAVE["书+章+进度 同事务落盘"]
+    SAVE --> LINK["本地 bge 书摘要相似度<br/>Top-3 建边 created_by=import"]
+    LINK --> MACRO["全部结束后<br/>唯一一次 SLEEP_MODEL 宏观扫描"]
+```
+
+### 3.5 人工可控性
+
+| 能力 | 入口 |
+| --- | --- |
+| 手动关联 / 断链 | `/link` `/sever` `/links`，Web「手动调控关联」 |
+| 彻底删书（含向量） | `/delete-book <id> --yes`，Web 书架 |
+| 编辑档案卡 / 策略 | Web「管家大脑」，走快照不覆盖历史 |
+| 版本回滚 | `/rollback <id>`，Web 版本历史一键回滚 |
+| 安全备份 | 启动自动备份（保留 5 份），`sqlite3.backup()` 保证 WAL 一致性 |
+
+---
+
+## 四、快速开始
+
+### 4.1 一键启动（Windows）
+
+下载/克隆后，直接双击根目录的：
+
+| 脚本 | 行为 |
+| --- | --- |
+| **`start_web.bat`** | 自动备份 → 启动 Streamlit 并打开浏览器 |
+| **`start_cli.bat`** | 自动备份 → 启动命令行版对话 |
+
+> 脚本已处理**路径含空格**的情况（本项目就是 `<项目目录>`），
+> 并会自动切换 UTF-8 代码页避免中文乱码。
+
+### 4.2 手动启动
 
 ```powershell
+cd "<项目目录>"
+
+# 依赖
 pip install -r requirements.txt
+
+# Web 界面
+python -m streamlit run web_app.py
+
+# 命令行
+python main.py
+python main.py --no-vector    # 只用 BM25，秒开
 ```
 
-如果没有外网或镜像不可用，可显式指定官方源：
-
-```powershell
-pip install --index-url https://pypi.org/simple -r requirements.txt
-```
-
-> 最小可行集（跑单元测试只需要这些）：`pip install pytest python-dotenv pydantic`
-> 加上 `openai`（真实调用）与 `jieba`（更准的中文分词）。
-> `chromadb` / `sentence-transformers` 缺席时，检索会自动降级为纯 BM25。
-
-## 2. 配置 `.env`
-
-在项目根目录创建 `.env`（已被 `.gitignore` 忽略）：
+### 4.3 配置 `.env`
 
 ```dotenv
 LLM_API_KEY=sk-xxxxxxxx
@@ -41,254 +261,120 @@ LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 
 CHAT_MODEL=qwen-plus
 SLEEP_MODEL=qwen-max
-LITE_MODEL=qwen-turbo
+LITE_MODEL=qwen-plus
 
-# 向量模型下载慢时打开镜像
-# HF_ENDPOINT=https://hf-mirror.com
-```
-
-## 3. 运行测试
-
-```powershell
-# 全部测试（不联网、不调用真实 LLM、不下载向量模型）
-pytest
-
-# 分模块
-pytest tests/test_config.py -v
-pytest tests/test_db.py -v
-pytest tests/test_llm_client.py -v
-pytest tests/test_retriever.py -v
-
-# 只看某个用例
-pytest -k "graph" -v
-```
-
-若 `pytest` 不在 PATH：
-
-```powershell
-python -m pytest
-```
-
-## 4. 联调自检
-
-```powershell
-# 离线自检（不联网、不花 token）：配置、FTS5 检索、图扩散
-python scripts/smoke_test.py
-
-# 真实调用百炼：chat / chat_json / chat_with_tools 三条链路各打一发
-python scripts/smoke_test.py --live
-
-# 逐角色冒烟：CHAT / LITE / SLEEP 各打 chat + JSON 输出模式
-python scripts/smoke_models.py
-python scripts/smoke_models.py --json-only
-python scripts/smoke_models.py --roles chat,sleep
-
-# 向量真机闭环：真实落盘 + 512 维向量 + cosine + BM25/向量 RRF（跑完自动清理）
-python scripts/smoke_vector.py
-python scripts/smoke_vector.py --keep     # 保留测试数据便于手工查看
-```
-
-若控制台中文乱码，先执行：
-
-```powershell
-$env:PYTHONIOENCODING="utf-8"
-[Console]::OutputEncoding=[Text.Encoding]::UTF8
-```
-
-### bge 向量模型怎么准备
-
-首次加载 `BAAI/bge-small-zh-v1.5` 需要约 96MB 权重。实测 **HuggingFace/hf-mirror 的大文件传输会卡在 0 MB**，
-推荐直接用魔搭（ModelScope）拉取到本地（实测 25.9 MB/s，3.7 秒完成）：
-
-```powershell
-python scripts/fetch_bge_model.py          # 下载到 data/models/bge-small-zh-v1.5
-python scripts/fetch_bge_model.py --check  # 校验文件是否齐备
-```
-
-`scripts/smoke_vector.py` 会自动优先使用该本地目录；也可在 `.env` 里把
-`EMBEDDING_MODEL` 指向本地路径实现完全离线：
-
-```dotenv
+# 想完全离线：指向本地模型目录
 EMBEDDING_MODEL=data/models/bge-small-zh-v1.5
 ```
 
-### 已知账号侧问题
+### 4.4 准备向量模型
 
-实测本账号 `qwen-turbo` 会稳定返回 **429 rate limit**（`qwen-plus` / `qwen-max` 正常）。
-这是百炼侧的模型配额问题，不是代码问题，因此 `.env` 里 `LITE_MODEL` 已改用 `qwen-plus`
-（实测 0.35s，够快）：
-
-```dotenv
-LITE_MODEL=qwen-plus   # qwen-turbo 在本账号 429
-```
-
-`scripts/smoke_models.py` 会自动识别 429 并给出诊断提示。
-
-## 5. 开始对话（Phase 2）
+HuggingFace 在国内常拉不动，推荐直接用魔搭（实测 25.9 MB/s）：
 
 ```powershell
-python main.py              # 完整模式（加载本地 bge 向量模型）
-python main.py --no-vector   # 只用 BM25，启动更快
-python main.py --db data/other.db   # 指定数据库（调试/多档案）
+python scripts/fetch_bge_model.py          # 下载到 data/models/bge-small-zh-v1.5
+python scripts/fetch_bge_model.py --check  # 校验完整性
 ```
-
-启动后会看到模型与检索状态。每轮对话下方会打印轻量观察日志：
-
-```
-▸ 新开一章（联想跃迁）  《你好，我最近老是睡不着…》第2章
-  ↳ 从睡眠延伸到白天焦虑
-  🔍 参考了：《失眠记录》
-  🛠 工具：open_book(book_id=3)
-  tokens: 1523
-```
-
-### 斜杠命令
-
-| 命令 | 作用 |
-| --- | --- |
-| `/close` | 手动封存当前书（原文快照固化进 `chapters.raw_text`，并刷新 FTS/向量），随后自动触发睡眠复盘 |
-| `/books` | 查看书架（ID / 书名 / 状态 / 章数 / 重要度） |
-| `/memory` | 查看当前 L1 三区：不可变基因、客观事实档案、动态默契策略 |
-| `/rollback <id>` | 回滚 L1 到指定版本（回滚本身也会新增一条版本快照） |
-| `/sleep` | 复盘所有**尚未复盘**的已封存书籍 |
-| `/sleep <id>` | 只复盘指定书 |
-| `/sleep <id> --force` | 重跑复盘（已复盘的书也会重新整理） |
-| `/import <路径>` | 导入 `.md` 历史对话（单个文件或文件夹递归） |
-| `/import <路径> --dry-run` | 只做本地切分，预估会切出多少本书（不调模型） |
-| `/import <路径> --limit 5` | 先小批量试跑 5 本 |
-| `/help` | 命令列表 |
-| `/exit` | 退出（退出前自动封存并复盘未完成的书） |
-
-### 对话行为说明
-
-- **动态成书**：超过 `BOOK_TIMEOUT_HOURS`（默认 2h）自动封存换书；否则由 `LITE_MODEL` 判三分支
-  `same_topic / new_chapter / new_book`，判定失败自动降级为 `same_topic`。
-- **记忆只能来自召回或翻书**：召回为空时人格会强制它"当作第一次听说"，避免编造回忆。
-- **工具自主触发**：`open_book`（翻原文）、`search_library`（二次搜库），不需要时不会调用。
-
-### 睡眠复盘（Phase 3）
-
-封存后会自动跑一次复盘（`--no-review` 可关闭），面板会打印：
-
-```
-💤 睡眠复盘
-《汇报焦虑》 复盘完成
-整书摘要：……
-章节摘要已更新 2 章，FTS 与向量已同步
-📌 提炼出 CBR 判例 领域=工作推进 置信度=0.9
-  症状：领导汇报前感到焦虑、担心专业形象受损
-  公理：把注意力从"表现好"转移到"清楚传达信息"，并提前准备问题清单
-🔗 关联边变化
-  - 《失眠记录》 帮助度 1.00 · 权重 0.30 → 0.70
-🧠 L1 已更新 → 新版本 v2（可用 /rollback 回退）
-  · 档案卡更新 1 项事实
-  · 新增策略 3 条
-```
-
-四步流水线：章节双层摘要（同步 FTS + 向量）→ CBR 判例 → 关联边打分/断链 → L1 增量微调。
-`evolving_strategies` 严格 ≤ 800 字，`immutable_persona` 永不变动。
-
-### 版本回滚怎么验证
-
-```powershell
-# 对话几轮 → /close 触发复盘 → /memory 看到 v2
-/memory
-/sleep --force        # 再复盘一次，通常生成 v3
-/rollback 1           # 回到最初的空档案
-/memory               # 版本号变成 v4，facts 为空、策略 0 字
-```
-
-每次变动（含回滚本身）都追加一行快照，`core_memory_versions` 只增不删。
-
-### 冷启动导入（Phase 4）
-
-把你过去所有的 `.md` 对话记录灌进图书馆。
-
-```text
-/import D:\历史对话 --dry-run      # 先看会切出多少本书、多少字符（不花 Token）
-/import D:\历史对话 --limit 3      # 先试跑 3 本，检查摘要质量
-/import D:\历史对话                # 正式导入（已导入的块会自动跳过）
-```
-
-支持的 Markdown 格式（越结构化越准）：
-
-```markdown
-# 会话标题
-
-**[USER]**
-
-问题……
 
 ---
 
-**[ASSISTANT]**
+## 五、界面一览
 
-回答……
-```
+| 页面 | 内容 |
+| --- | --- |
+| 💬 **伴生对话室** | 左栏聊天（显示当前书名/章号、一键封存复盘）；右栏实时透视本轮召回、工具调用、CBR 命中 |
+| 🕸️ **认知关联星图** | plotly 交互图，按边权/来源筛选、隐藏断链、⚡星形标出有判例的书、悬停看摘要 |
+| 📚 **书架 & 判例墙** | 91 本书搜索筛选；整书摘要 → 各章摘要 → 原文逐层下钻；单本重跑复盘 / 彻底删除；CBR 卡片墙按领域筛选 |
+| 🧠 **管家大脑** | 基因区只读；档案卡与策略可编辑（实时 `199/800` 字）；版本历史一键回滚；手动建边/断链；孤儿向量清理 |
 
-也识别 `#`/`##` 标题、`---` 分隔线、`User:`/`你：`/`AI：`/`助手：` 等角色前缀；
-没有角色标记或会话边界时，会用本地 bge 计算相邻发言的语义断崖来切分。
+---
 
-**成本与安全**：
+## 六、常用命令
 
-- 全程用 `CHAT_MODEL`（qwen-plus）串行处理，**绝不**用 qwen-max 扫原文；429 自动指数退避。
-- 每本书最多 2 次调用（摘要 + CBR，且 CBR 只对 ≥500 字的会话做）。
-- 逐本落盘 + `import_progress` 记录哈希，**中断后重跑自动续传**，不重复花 Token。
-- 导入期间**绝不**逐本改人设；全部结束后只做一次宏观扫描（qwen-max）初始化档案卡。
+| 命令 | 作用 |
+| --- | --- |
+| `/close` | 封存当前书并触发复盘 |
+| `/books` | 查看书架 |
+| `/memory` | 查看 L1 三区 |
+| `/rollback <id>` | 回滚 L1 版本 |
+| `/sleep [id] [--force]` | 复盘未复盘的书 / 重跑指定书 |
+| `/import <路径> [--dry-run] [--limit N]` | 批量导入 Markdown 历史 |
+| `/links [书id]` | 查看关联边（含边 ID） |
+| `/link <a> <b> [权重]` | 人工关联两本书 |
+| `/sever <边ID> [--undo]` | 手动断链 / 恢复 |
+| `/delete-book <id> --yes` | 彻底删除一本书 |
+| `/exit` | 退出（自动封存 + 复盘） |
 
-### CBR 症状命中提醒
+---
 
-当召回到的书带有判例（`cbr_json`），系统提示里会出现：
-
-```
-【⚡ 判例命中 · 你过去踩过同类的坑】
-以下是你自己沉淀的复盘。只有当用户此刻的处境真的对上号时才用：
-- 要用他眼前的具体事去点醒，不要照本宣科背诵公理；
-...
-- 《职场汇报中的数据与尊严》｜领域：工作推进
-  当时出现的症状：当众被突然打断质疑、被问住时脑子空白几秒……
-  归纳出的公理：被问住时的缓冲话术不是退让，而是主动掌控节奏……
-```
-
-管家会被明确要求"结合眼前处境自然点醒"，而不是背诵抽象法条。
-
-## 6. 目录结构
+## 七、目录结构
 
 ```text
-main.py                # CLI 主入口（Phase 2）
-src/
-├── config.py        # Settings：.env → 模型分层、检索参数、路径
-├── db.py            # SQLite + FTS5（jieba 分词），books/chapters/links/messages/core_memory_versions
-├── vector_store.py  # ChromaDB + bge-small-zh-v1.5（惰性导入，可降级）
-├── llm_client.py    # openai SDK 封装：chat / chat_json / chat_with_tools
-├── retriever.py     # BM25 + 向量 RRF 融合 + 双向加权图扩散
-├── persona.py       # L1 不可变基因与初始化引导（butler / sleep_cycle 共用）
-├── butler.py        # Phase 2：L1 三区 / 动态召回 / 工具调用 / 动态成书 / CBR 提醒
-├── sleep_cycle.py   # Phase 3：双层摘要 / CBR / 边权复盘 / L1 微调
-└── importer.py      # Phase 4：Markdown 批量导入 / 断点续传 / 零成本建网
-scripts/
-├── smoke_test.py      # Phase 1 离线/联调自检
-├── smoke_models.py    # 逐角色真实调用百炼（chat + JSON）
-├── smoke_vector.py    # 向量真机闭环（落盘 / 512 维 / cosine / RRF）
-└── fetch_bge_model.py # 从魔搭拉取 bge 权重
-tests/                 # pytest 用例（假客户端 / 假向量库）
-├── fixtures/history_sample.md  # 导入解析用的样例历史记录
-data/                  # 运行期数据（已 gitignore）
-├── library.db
-├── chroma_db/
-└── models/bge-small-zh-v1.5/
+├── main.py                 # CLI 入口
+├── web_app.py              # Streamlit 可视化
+├── start_web.bat           # 一键启动 Web（含备份）
+├── start_cli.bat           # 一键启动 CLI（含备份）
+├── DESIGN.md               # 完整开发蓝图（各阶段规范）
+├── requirements.txt
+├── .env                    # 密钥与模型配置（gitignore）
+├── data/                   # 运行期数据（gitignore）
+│   ├── library.db
+│   ├── chroma_db/
+│   ├── models/bge-small-zh-v1.5/
+│   └── backups/
+├── src/
+│   ├── config.py           # 配置（模型分层 / 检索参数 / 超时阈值）
+│   ├── db.py               # SQLite + FTS5 + 批量事务 + 数据治理
+│   ├── vector_store.py     # ChromaDB + bge 封装（惰性导入，可降级）
+│   ├── llm_client.py       # openai SDK（chat / chat_json / chat_with_tools）
+│   ├── retriever.py        # 混合检索 + 图扩散
+│   ├── persona.py          # 不可变基因与 L1 初始化
+│   ├── butler.py           # 对话层（L1 / 召回 / 工具 / 动态成书 / CBR 提醒）
+│   ├── sleep_cycle.py      # 睡眠复盘四步流水线
+│   ├── importer.py         # Markdown 批量导入（断点续传 / 零成本建网）
+│   └── backup.py           # SQLite Online Backup 滚动备份
+├── scripts/                # 冒烟脚本与模型拉取
+└── tests/                  # 324 项单元测试
 ```
 
-## 7. 快速自检
+---
+
+## 八、测试
 
 ```powershell
-python -c "from src.config import get_settings; s=get_settings(); print(s.chat_model, s.llm_base_url)"
-
-python -c "
-from src.db import LibraryDB
-db = LibraryDB('data/library.db')
-bid = db.create_book('睡眠科学', topic='健康')
-db.add_chapter(bid, 1, '睡眠质量', '如何提高深度睡眠的质量。')
-print(db.search_bm25('睡眠', limit=3))
-"
+python -m pytest              # 全部（约 10 秒，不联网）
+python -m pytest tests/test_importer.py -v
+python -m pytest -k "graph" -v
 ```
+
+| 文件 | 覆盖 |
+| --- | --- |
+| `test_config.py` | 配置读取与缺项报错 |
+| `test_db.py` | 建表 / FTS / 批量事务 / 消息 / 版本 |
+| `test_llm_client.py` | 模型分层 / 工具调用 / JSON 输出 / 重试 |
+| `test_retriever.py` | RRF / 图扩散 / 断链 / 预算 |
+| `test_butler.py` | L1 / 分章 / 工具 / 落盘 / CBR 提醒 |
+| `test_sleep_cycle.py` | 四步复盘 / 800 字上限 / 回滚 |
+| `test_importer.py` | Markdown 解析 / 续传 / 建网 / 宏观扫描 |
+| `test_backup.py` | Online Backup / 滚动清理 / 还原 |
+| `test_governance.py` | 彻底删书 / 人工建边 / 编辑快照 |
+| `test_web_helpers.py` | 图谱构建 / 透视面板 / CBR 卡片 |
+
+> 所有测试使用 `tmp_path` 或 `:memory:` 隔离库，**不会触碰真实数据**。
+
+---
+
+## 九、注意事项
+
+- **`.env` 与 `data/` 已在 `.gitignore` 中**，密钥与个人记忆不会被提交。
+- 备份用 `sqlite3.Connection.backup()` 而非文件拷贝——WAL 模式下直接 copy 可能丢最新事务。
+- 删除书会连带清理章节、消息、关联边、FTS 与 ChromaDB 向量；操作前请确认影响面。
+- 用 `--db` 指定别的库时，向量目录会自动切到 `<db>.chroma`，避免不同库的 `chapter_id` 互相覆盖。
+- 自动复盘每次会调用 3~4 次 `qwen-max`，单本约 15~30 秒；批量导入一律用 `qwen-plus` 串行以控成本。
+
+---
+
+## 十、许可与致谢
+
+个人项目，供学习与自用。灵感来自图书馆学、认知科学的间隔重复与联想记忆理论，
+以及 CBR（Case-Based Reasoning）思想。

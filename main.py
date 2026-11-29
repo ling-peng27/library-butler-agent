@@ -59,6 +59,10 @@ HELP_TEXT = """[bold]可用命令[/bold]
   [cyan]/sleep <id> --force[/cyan] 重跑指定书的复盘
   [cyan]/import <路径>[/cyan]     导入 .md 历史对话（文件或文件夹）
   [cyan]/import <路径> --dry-run[/cyan] 只预估会切出多少本书
+  [cyan]/links [书id][/cyan]      查看关联边（含边 ID）
+  [cyan]/link <a> <b> [权重][/cyan] 人工关联两本书
+  [cyan]/sever <边ID> [--undo][/cyan] 手动断链 / 恢复关联
+  [cyan]/delete-book <id> --yes[/cyan] 彻底删除一本书（含向量）
   [cyan]/help[/cyan]             显示本帮助
   [cyan]/exit[/cyan]             退出（自动封存未完成的书）
 
@@ -278,6 +282,124 @@ def handle_import(butler: Butler, argument: str) -> None:
         console.print("[dim]提示：导入的书默认已封存；可用 /books 查看，用 /sleep 单独复盘某本。[/dim]")
 
 
+def handle_link(butler: Butler, argument: str) -> None:
+    """`/link <a> <b> [权重]` 人工关联两本书。"""
+    parts = (argument or "").split()
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        console.print("[yellow]用法：/link <书A id> <书B id> [权重 0~1][/yellow]")
+        return
+    first, second = int(parts[0]), int(parts[1])
+    weight = 0.8
+    if len(parts) >= 3:
+        try:
+            weight = max(0.0, min(1.0, float(parts[2])))
+        except ValueError:
+            console.print("[yellow]权重必须是 0~1 的数字。[/yellow]")
+            return
+
+    for book_id in (first, second):
+        book = butler.db.get_book(book_id)
+        if book is None:
+            console.print(f"[yellow]没有 id={book_id} 的书。[/yellow]")
+            return
+
+    link = butler.db.link_books(first, second, weight=weight)
+    title_a = (butler.db.get_book(first) or {}).get("title", "")
+    title_b = (butler.db.get_book(second) or {}).get("title", "")
+    console.print(
+        f"[green]已建立关联（来源=user）[/green]：《{title_a}》 ↔ 《{title_b}》"
+        f"  权重 {float(link.get('weight', weight)):.2f} · link_id={link.get('id')}"
+    )
+
+
+def handle_sever(butler: Butler, argument: str) -> None:
+    """`/sever <link_id> [--undo]` 手动断链或恢复。"""
+    parts = (argument or "").split()
+    if not parts or not parts[0].isdigit():
+        console.print("[yellow]用法：/sever <link_id>（加 --undo 表示恢复）[/yellow]")
+        console.print("[dim]边 id 可用 /links 查看。[/dim]")
+        return
+    link_id = int(parts[0])
+    undo = "--undo" in parts or "-u" in parts
+
+    if undo:
+        ok = butler.db.unsever_link_by_id(link_id)
+        console.print(
+            f"[green]已恢复关联边 {link_id}[/green]" if ok else f"[yellow]没有 id={link_id} 的边。[/yellow]"
+        )
+        return
+    ok = butler.db.sever_link_by_id(link_id)
+    console.print(
+        f"[green]已切断关联边 {link_id}[/green]（可用 /sever {link_id} --undo 恢复）"
+        if ok
+        else f"[yellow]没有 id={link_id} 的边。[/yellow]"
+    )
+
+
+def handle_links(butler: Butler, argument: str) -> None:
+    """`/links [书id]` 列出关联边。"""
+    parts = (argument or "").split()
+    book_id = int(parts[0]) if parts and parts[0].isdigit() else None
+    edges = butler.db.list_links(book_id, include_severed=True)
+    if not edges:
+        console.print("[yellow]没有关联边。[/yellow]")
+        return
+
+    table = Table(title="🕸️ 关联边", header_style="bold cyan")
+    for column in ("边ID", "来源书", "目标书", "权重", "来源", "状态"):
+        table.add_column(column)
+    for edge in edges[:40]:
+        src = butler.db.get_book(int(edge["src_book_id"])) or {}
+        dst = butler.db.get_book(int(edge["dst_book_id"])) or {}
+        table.add_row(
+            str(edge["id"]),
+            f"[{edge['src_book_id']}] {src.get('title', '')[:16]}",
+            f"[{edge['dst_book_id']}] {dst.get('title', '')[:16]}",
+            f"{float(edge['weight']):.2f}",
+            str(edge.get("created_by") or "model"),
+            "[red]已断链[/red]" if edge.get("is_severed") else "[green]正常[/green]",
+        )
+    console.print(table)
+
+
+def handle_delete_book(butler: Butler, argument: str) -> None:
+    """`/delete-book <id> [--yes]` 彻底删除一本书。"""
+    parts = (argument or "").split()
+    if not parts or not parts[0].isdigit():
+        console.print("[yellow]用法：/delete-book <book_id> --yes[/yellow]")
+        return
+    book_id = int(parts[0])
+    impact = butler.db.describe_book_deletion(book_id)
+    if not impact.get("exists"):
+        console.print(f"[yellow]没有 id={book_id} 的书。[/yellow]")
+        return
+
+    console.print(
+        Panel(
+            f"[bold]《{impact['title']}》[/bold]（id={book_id}, {impact['status']}）\n"
+            f"将永久删除：{impact['chapters']} 个章节 · {impact['messages']} 条消息 · "
+            f"{impact['links']} 条关联边"
+            + ("（含 CBR 判例）" if impact["has_cbr"] else "")
+            + ("\n[dim]该书有导入记录，删除后 import_progress 会保留，避免重复导入。[/dim]"
+               if impact["imported"] else ""),
+            title="[bold red]⚠ 彻底删除确认[/bold red]",
+            border_style="red",
+        )
+    )
+    if "--yes" not in parts and "-y" not in parts:
+        console.print("[yellow]未执行。确认无误请追加 --yes 重试。[/yellow]")
+        return
+
+    result = butler.db.delete_book(book_id)
+    removed_vectors = butler.db.delete_book_vectors(
+        butler.vector_store, result.get("chapter_ids", [])
+    )
+    console.print(
+        f"[green]已彻底删除[/green]《{impact['title']}》："
+        f"{result.get('chapters', 0)} 章 / {result.get('links', 0)} 条边 / {removed_vectors} 个向量"
+    )
+
+
 def print_banner(butler: Butler, vector_ready: bool) -> None:
     settings = butler.settings
     subtitle = (
@@ -486,6 +608,14 @@ def dispatch(butler: Butler, line: str) -> bool:
         handle_sleep(butler, argument)
     elif command == "import":
         handle_import(butler, argument)
+    elif command == "link":
+        handle_link(butler, argument)
+    elif command == "sever":
+        handle_sever(butler, argument)
+    elif command == "links":
+        handle_links(butler, argument)
+    elif command in ("delete-book", "delete_book"):
+        handle_delete_book(butler, argument)
     else:
         console.print(f"[yellow]未知命令 /{command}[/yellow]，输入 /help 查看可用命令。")
     return True
@@ -497,6 +627,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Library-Butler Agent")
     parser.add_argument("--no-vector", action="store_true", help="跳过向量库，只用 BM25")
     parser.add_argument("--no-review", action="store_true", help="封存后不自动复盘（仍可 /sleep 手动触发）")
+    parser.add_argument("--no-backup", action="store_true", help="启动时不自动备份")
     parser.add_argument("--db", default=None, help="覆盖数据库路径（调试用）")
     args = parser.parse_args()
 
@@ -509,6 +640,16 @@ def main() -> int:
 
     settings.ensure_data_dirs()
     db = LibraryDB(args.db or settings.db_path)
+
+    # 启动前安全滚动备份（WAL 一致性快照，失败不阻断启动）
+    if not args.no_backup:
+        from src.backup import backup_on_startup
+
+        result = backup_on_startup(args.db or settings.db_path, keep=5)
+        if result.ok:
+            console.print(f"[dim]🛡 {result.describe()}[/dim]")
+        elif "不存在" not in result.skipped_reason:
+            console.print(f"[yellow]🛡 {result.describe()}[/yellow]")
 
     # 用 --db 指定别的库时，向量目录必须跟着走。
     # 否则不同库共用同一个 Chroma 集合，chapter_id 会互相覆盖。

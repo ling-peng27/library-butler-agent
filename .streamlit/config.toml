@@ -1,0 +1,19 @@
+# Streamlit 项目级配置（会被 `streamlit run web_app.py` 自动读取）
+# 目的：把它当成一个正经产品界面，而不是开发者的调试面板。
+
+[client]
+# 精简工具条：隐藏 Deploy 按钮与开发弹窗
+toolbarMode = "minimal"
+showSidebarNavigation = false
+showErrorDetails = true
+
+[browser]
+gatherUsageStats = false
+
+[server]
+# 关掉文件监听，避免误触发整页重载（数据量大的页面重载成本高）
+fileWatcherType = "none"
+maxUploadSize = 50
+
+[runner]
+magicEnabled = true

@@ -827,6 +827,79 @@ class Butler:
         """召回摘要的 token 粗估（供调试/测试使用）。"""
         return sum(approx_tokens(hit.chapter_summary) for hit in hits)
 
+    # ------------------------------------------------------------ Phase 5 可视化支持
+
+    def detach_current_book(self) -> None:
+        """放开当前书（不封存），用于 Web 会话重置或切换。"""
+        self.current_book_id = None
+        self.current_chapter_id = None
+
+    def current_context(self) -> dict[str, Any] | None:
+        """当前正在写的书 + 章，供右侧"大脑透视"展示。"""
+        if self.current_book_id is None:
+            return None
+        book = self.db.get_book(self.current_book_id)
+        if book is None:
+            return None
+        chapters = self.db.list_chapters(self.current_book_id)
+        seq = 0
+        title = ""
+        if self.current_chapter_id is not None:
+            for chapter in chapters:
+                if int(chapter["id"]) == int(self.current_chapter_id):
+                    seq = int(chapter["seq"])
+                    title = chapter.get("title") or ""
+                    break
+        return {
+            "book_id": int(book["id"]),
+            "title": book.get("title", ""),
+            "chapter_id": self.current_chapter_id,
+            "chapter_seq": seq,
+            "chapter_title": title,
+            "chapter_count": len(chapters),
+            "message_count": len(self.db.list_messages(int(book["id"]))),
+        }
+
+    def recent_dialogue(self, limit: int = 40) -> list[dict[str, Any]]:
+        """当前书的对白（仅 user/assistant，供 Web 聊天区回显）。"""
+        if self.current_book_id is None:
+            return []
+        rows = self.db.list_messages(self.current_book_id)
+        return [
+            {
+                "role": row["role"],
+                "content": row["content"],
+                "created_at": row.get("created_at", ""),
+            }
+            for row in rows
+            if row["role"] in ("user", "assistant") and not row["tool_name"]
+        ][-limit:]
+
+    def cbr_cards(self, limit: int = 200) -> list[dict[str, Any]]:
+        """CBR 判例墙数据：所有带 cbr_json 的书。"""
+        cards: list[dict[str, Any]] = []
+        for book in self.db.list_books(limit=limit):
+            cbr = book.get("cbr")
+            if not cbr:
+                continue
+            symptoms = [str(item) for item in (cbr.get("trigger_symptoms") or []) if str(item).strip()]
+            axiom = str(cbr.get("core_axiom") or "").strip()
+            if not symptoms or not axiom:
+                continue
+            cards.append(
+                {
+                    "book_id": int(book["id"]),
+                    "title": book.get("title", ""),
+                    "domain": str(cbr.get("cbr_domain") or "未标注"),
+                    "symptoms": symptoms,
+                    "axiom": axiom,
+                    "confidence": float(cbr.get("confidence") or 0.0),
+                    "summary": book.get("summary", ""),
+                }
+            )
+        cards.sort(key=lambda card: card["confidence"], reverse=True)
+        return cards
+
 
 # ---------------------------------------------------------------- 工厂
 

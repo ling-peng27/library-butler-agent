@@ -146,13 +146,15 @@ python main.py --db data/other.db   # 指定数据库（调试/多档案）
 
 | 命令 | 作用 |
 | --- | --- |
-| `/close` | 手动封存当前书（原文快照固化进 `chapters.raw_text`，并刷新 FTS/向量） |
+| `/close` | 手动封存当前书（原文快照固化进 `chapters.raw_text`，并刷新 FTS/向量），随后自动触发睡眠复盘 |
 | `/books` | 查看书架（ID / 书名 / 状态 / 章数 / 重要度） |
 | `/memory` | 查看当前 L1 三区：不可变基因、客观事实档案、动态默契策略 |
 | `/rollback <id>` | 回滚 L1 到指定版本（回滚本身也会新增一条版本快照） |
-| `/sleep` | 睡眠复盘（Phase 3 未实现，只给提示，不报错） |
+| `/sleep` | 复盘所有**尚未复盘**的已封存书籍 |
+| `/sleep <id>` | 只复盘指定书 |
+| `/sleep <id> --force` | 重跑复盘（已复盘的书也会重新整理） |
 | `/help` | 命令列表 |
-| `/exit` | 退出（退出前自动封存未完成的书） |
+| `/exit` | 退出（退出前自动封存并复盘未完成的书） |
 
 ### 对话行为说明
 
@@ -160,6 +162,40 @@ python main.py --db data/other.db   # 指定数据库（调试/多档案）
   `same_topic / new_chapter / new_book`，判定失败自动降级为 `same_topic`。
 - **记忆只能来自召回或翻书**：召回为空时人格会强制它"当作第一次听说"，避免编造回忆。
 - **工具自主触发**：`open_book`（翻原文）、`search_library`（二次搜库），不需要时不会调用。
+
+### 睡眠复盘（Phase 3）
+
+封存后会自动跑一次复盘（`--no-review` 可关闭），面板会打印：
+
+```
+💤 睡眠复盘
+《汇报焦虑》 复盘完成
+整书摘要：……
+章节摘要已更新 2 章，FTS 与向量已同步
+📌 提炼出 CBR 判例 领域=工作推进 置信度=0.9
+  症状：领导汇报前感到焦虑、担心专业形象受损
+  公理：把注意力从"表现好"转移到"清楚传达信息"，并提前准备问题清单
+🔗 关联边变化
+  - 《失眠记录》 帮助度 1.00 · 权重 0.30 → 0.70
+🧠 L1 已更新 → 新版本 v2（可用 /rollback 回退）
+  · 档案卡更新 1 项事实
+  · 新增策略 3 条
+```
+
+四步流水线：章节双层摘要（同步 FTS + 向量）→ CBR 判例 → 关联边打分/断链 → L1 增量微调。
+`evolving_strategies` 严格 ≤ 800 字，`immutable_persona` 永不变动。
+
+### 版本回滚怎么验证
+
+```powershell
+# 对话几轮 → /close 触发复盘 → /memory 看到 v2
+/memory
+/sleep --force        # 再复盘一次，通常生成 v3
+/rollback 1           # 回到最初的空档案
+/memory               # 版本号变成 v4，facts 为空、策略 0 字
+```
+
+每次变动（含回滚本身）都追加一行快照，`core_memory_versions` 只增不删。
 
 ## 6. 目录结构
 
@@ -171,7 +207,9 @@ src/
 ├── vector_store.py  # ChromaDB + bge-small-zh-v1.5（惰性导入，可降级）
 ├── llm_client.py    # openai SDK 封装：chat / chat_json / chat_with_tools
 ├── retriever.py     # BM25 + 向量 RRF 融合 + 双向加权图扩散
-└── butler.py        # Phase 2：L1 三区 / 动态召回 / 工具调用 / 动态成书
+├── persona.py       # L1 不可变基因与初始化引导（butler / sleep_cycle 共用）
+├── butler.py        # Phase 2：L1 三区 / 动态召回 / 工具调用 / 动态成书
+└── sleep_cycle.py   # Phase 3：双层摘要 / CBR / 边权复盘 / L1 微调
 scripts/
 ├── smoke_test.py      # Phase 1 离线/联调自检
 ├── smoke_models.py    # 逐角色真实调用百炼（chat + JSON）

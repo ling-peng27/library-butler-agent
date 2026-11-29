@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS books (
     summary     TEXT NOT NULL DEFAULT '',
     cbr_json    TEXT,
     importance  REAL NOT NULL DEFAULT 0.5,
+    reviewed_at TEXT,
     created_at  TEXT NOT NULL,
     sealed_at   TEXT,
     updated_at  TEXT NOT NULL
@@ -136,6 +137,7 @@ CREATE TABLE IF NOT EXISTS links (
     created_by     TEXT NOT NULL DEFAULT 'model',
     is_severed     INTEGER NOT NULL DEFAULT 0,
     severed_at     TEXT,
+    ineffective_count INTEGER NOT NULL DEFAULT 0,
     last_touched_at TEXT NOT NULL,
     created_at     TEXT NOT NULL,
     UNIQUE (src_book_id, dst_book_id, relation),
@@ -188,8 +190,10 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "created_by": "TEXT NOT NULL DEFAULT 'model'",
         "is_severed": "INTEGER NOT NULL DEFAULT 0",
         "severed_at": "TEXT",
+        "ineffective_count": "INTEGER NOT NULL DEFAULT 0",
     },
     "messages": {"tool_name": "TEXT", "tool_call_id": "TEXT", "seq": "INTEGER"},
+    "books": {"reviewed_at": "TEXT"},
 }
 
 _BOOK_WRITABLE = {
@@ -339,6 +343,30 @@ class LibraryDB:
         if summary is not None:
             fields["summary"] = summary
         self.update_book(book_id, **fields)
+
+    def mark_book_reviewed(self, book_id: int, when: str | None = None) -> None:
+        """标记该书已完成睡眠复盘（Phase 3），用于 /sleep 跳过与重跑判断。"""
+        self.conn.execute(
+            "UPDATE books SET reviewed_at = ?, updated_at = ? WHERE id = ?",
+            (when or to_iso(), to_iso(), int(book_id)),
+        )
+        self._commit()
+
+    def list_unreviewed_sealed(self, limit: int = 50) -> list[dict[str, Any]]:
+        """已封存但还没复盘的书，按封存时间升序（先封先复盘）。"""
+        rows = self.conn.execute(
+            "SELECT * FROM books WHERE status = 'sealed' AND reviewed_at IS NULL"
+            " ORDER BY sealed_at IS NULL, sealed_at, id LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [self._book_dict(row) for row in rows]  # type: ignore[misc]
+
+    def list_sealed(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM books WHERE status = 'sealed' ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [self._book_dict(row) for row in rows]  # type: ignore[misc]
 
     # ------------------------------------------------------------ 章节
 
@@ -763,20 +791,58 @@ class LibraryDB:
         关联边是有向的，但"又被用到了"这件事与方向无关，因此这里不区分 src/dst。
         返回新权重；两书之间尚无该 relation 的边时返回 None。
         """
+        link = self.get_link_between(book_a, book_b, relation=relation)
+        if link is None:
+            return None
+        new_weight = max(0.0, min(1.0, float(link["weight"]) + float(delta)))
+        self.set_link_metrics(int(link["id"]), weight=new_weight)
+        return new_weight
+
+    def get_link_between(
+        self, book_a: int, book_b: int, relation: str = "related"
+    ) -> dict[str, Any] | None:
+        """取两书之间**任意方向**的边。"""
         row = self.conn.execute(
-            "SELECT id, weight FROM links WHERE relation = ? AND"
+            "SELECT * FROM links WHERE relation = ? AND"
             " ((src_book_id = ? AND dst_book_id = ?) OR (src_book_id = ? AND dst_book_id = ?))",
             (relation, book_a, book_b, book_b, book_a),
         ).fetchone()
-        if row is None:
-            return None
-        new_weight = max(0.0, min(1.0, float(row["weight"]) + float(delta)))
+        return dict(row) if row else None
+
+    def set_link_metrics(
+        self,
+        link_id: int,
+        *,
+        weight: float | None = None,
+        ineffective_count: int | None = None,
+        is_severed: bool | None = None,
+        touch: bool = True,
+    ) -> dict[str, Any] | None:
+        """按需更新边权 / 无效计数 / 断链标记，返回更新后的整行。"""
+        fields: dict[str, Any] = {}
+        if weight is not None:
+            fields["weight"] = max(0.0, min(1.0, float(weight)))
+        if ineffective_count is not None:
+            fields["ineffective_count"] = max(0, int(ineffective_count))
+        if is_severed is not None:
+            fields["is_severed"] = 1 if is_severed else 0
+            fields["severed_at"] = to_iso() if is_severed else None
+        if touch:
+            fields["last_touched_at"] = to_iso()
+        if not fields:
+            return self.conn.execute(
+                "SELECT * FROM links WHERE id = ?", (int(link_id),)
+            ).fetchone() and dict(
+                self.conn.execute("SELECT * FROM links WHERE id = ?", (int(link_id),)).fetchone()
+            )
+        assignments = ", ".join(f"{name} = ?" for name in fields)
         self.conn.execute(
-            "UPDATE links SET weight = ?, last_touched_at = ? WHERE id = ?",
-            (new_weight, to_iso(), row["id"]),
+            f"UPDATE links SET {assignments} WHERE id = ?",
+            list(fields.values()) + [int(link_id)],
         )
         self._commit()
-        return new_weight
+        row = self.conn.execute("SELECT * FROM links WHERE id = ?", (int(link_id),)).fetchone()
+        return dict(row) if row else None
 
     # ------------------------------------------------------------ 逐轮消息
 

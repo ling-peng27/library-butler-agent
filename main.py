@@ -64,6 +64,85 @@ ACTION_STYLE = {
 
 # ---------------------------------------------------------------- 渲染
 
+def print_sleep_report(report: Any) -> None:
+    """打印一次睡眠复盘的结果。"""
+    if getattr(report, "failed", False):
+        console.print(
+            f"[red]💤 复盘失败[/red]《{report.title}》：{report.error}\n"
+            f"  [dim]这本书保持「未复盘」状态，可用 /sleep 重试。[/dim]"
+        )
+        return
+
+    if getattr(report, "skipped", False):
+        console.print(f"[dim]💤 《{report.title}》已复盘过，跳过（/sleep {report.book_id} --force 可重跑）[/dim]")
+        return
+
+    lines: list[str] = []
+    lines.append(f"[bold]《{report.title}》[/bold] 复盘完成")
+    if report.book_summary:
+        lines.append(f"[dim]整书摘要：{report.book_summary}[/dim]")
+    lines.append(f"章节摘要已更新 [bold]{report.chapter_updates}[/bold] 章，FTS 与向量已同步")
+
+    if report.cbr:
+        symptoms = "、".join(report.cbr.get("trigger_symptoms") or [])
+        lines.append(
+            f"[magenta]📌 提炼出 CBR 判例[/magenta] 领域={report.cbr.get('cbr_domain')} "
+            f"置信度={report.cbr.get('confidence')}\n"
+            f"  症状：{symptoms}\n"
+            f"  公理：{report.cbr.get('core_axiom')}"
+        )
+    else:
+        lines.append(f"[dim]📌 未提炼 CBR：{report.cbr_skipped_reason or '不适用'}[/dim]")
+
+    if report.link_changes:
+        lines.append("[cyan]🔗 关联边变化[/cyan]")
+        for change in report.link_changes:
+            lines.append(f"  - {change.describe()}")
+    else:
+        lines.append("[dim]🔗 本轮没有被引用的历史书，边权未变动[/dim]")
+
+    if report.memory_changed:
+        lines.append(
+            f"[green]🧠 L1 已更新 → 新版本 v{report.memory_version}[/green]"
+            f"（可用 /rollback 回退）"
+        )
+        for note in report.memory_notes:
+            lines.append(f"  [dim]· {note}[/dim]")
+    else:
+        note = "；".join(report.memory_notes) if report.memory_notes else "无变化"
+        lines.append(f"[dim]🧠 L1 未变动（{note}）[/dim]")
+
+    if report.warnings:
+        for warning in report.warnings:
+            lines.append(f"[yellow]  ! {warning}[/yellow]")
+
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title="[bold]💤 睡眠复盘[/bold]",
+            border_style="blue",
+        )
+    )
+
+
+def run_reviews(butler: Butler, reports_getter, label: str) -> list[Any]:
+    """在"正在进行睡眠复盘…"提示下执行复盘并打印结果。"""
+    with console.status(f"[dim]{label}[/dim]", spinner="dots"):
+        reports = reports_getter()
+    for report in reports:
+        print_sleep_report(report)
+    if not reports:
+        console.print("[dim]没有需要复盘的书。[/dim]")
+    return reports
+
+
+def flush_pending(butler: Butler) -> None:
+    """把本次会话封存的书排队复盘。"""
+    if not butler.pending_reviews:
+        return
+    run_reviews(butler, butler.run_pending_reviews, "正在进行睡眠复盘…")
+
+
 def print_banner(butler: Butler, vector_ready: bool) -> None:
     settings = butler.settings
     subtitle = (
@@ -199,33 +278,37 @@ def _json_pretty(value: object) -> str:
 
 # ---------------------------------------------------------------- 命令
 
-def handle_sleep(butler: Butler) -> None:
-    """Phase 3 接口预留：模块不存在时平滑提示，不报错。"""
-    import importlib
+def handle_sleep(butler: Butler, argument: str) -> None:
+    """`/sleep` 复盘：默认处理所有未复盘的封存书，`--force` 全部重跑。"""
+    raw = (argument or "").strip()
+    force = "--force" in raw or "-f" in raw
+    tokens = [item for item in raw.split() if not item.startswith("-")]
 
-    try:
-        module = importlib.import_module("src.sleep_cycle")
-    except ImportError:
-        console.print(
-            Panel(
-                "睡眠复盘属于 [bold]Phase 3[/bold]，`src/sleep_cycle.py` 尚未实现。\n"
-                "当前封存的书已经安全落盘（`chapters.raw_text` 已固化），"
-                "等 Phase 3 上线后可直接对它们复盘，不需要重新整理。",
-                title="[yellow]💤 /sleep[/yellow]",
-                border_style="yellow",
-            )
+    if tokens:
+        target = tokens[0]
+        if not target.isdigit():
+            console.print("[yellow]用法：/sleep [书 id] [--force][/yellow]")
+            return
+        book_id = int(target)
+        book = butler.db.get_book(book_id)
+        if book is None:
+            console.print(f"[yellow]没有 id={book_id} 的书。[/yellow]")
+            return
+        if book.get("status") != "sealed":
+            console.print(f"[yellow]《{book['title']}》还没封存，先 /close 再来复盘。[/yellow]")
+            return
+        run_reviews(
+            butler,
+            lambda: [butler.run_sleep_for(book_id, force=force)],
+            f"正在复盘《{book['title']}》…",
         )
         return
 
-    runner = getattr(module, "run_sleep_cycle", None)
-    if runner is None:
-        console.print("[yellow]src.sleep_cycle 已存在但未提供 run_sleep_cycle()。[/yellow]")
-        return
-    try:
-        runner(butler.db, llm=butler.llm, settings=butler.settings)
-        console.print("[green]睡眠复盘完成。[/green]")
-    except Exception as exc:  # noqa: BLE001
-        console.print(f"[red]复盘失败：{exc}[/red]")
+    run_reviews(
+        butler,
+        lambda: butler.sleep_backlog(force=force),
+        "正在进行睡眠复盘…",
+    )
 
 
 def handle_rollback(butler: Butler, argument: str) -> None:
@@ -257,6 +340,7 @@ def dispatch(butler: Butler, line: str) -> bool:
         console.print(HELP_TEXT)
     elif command == "close":
         print_close(butler.close_current_book())
+        flush_pending(butler)
     elif command == "books":
         print_shelf(butler.shelf())
     elif command == "memory":
@@ -264,7 +348,7 @@ def dispatch(butler: Butler, line: str) -> bool:
     elif command == "rollback":
         handle_rollback(butler, argument)
     elif command == "sleep":
-        handle_sleep(butler)
+        handle_sleep(butler, argument)
     else:
         console.print(f"[yellow]未知命令 /{command}[/yellow]，输入 /help 查看可用命令。")
     return True
@@ -275,6 +359,7 @@ def dispatch(butler: Butler, line: str) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Library-Butler Agent")
     parser.add_argument("--no-vector", action="store_true", help="跳过向量库，只用 BM25")
+    parser.add_argument("--no-review", action="store_true", help="封存后不自动复盘（仍可 /sleep 手动触发）")
     parser.add_argument("--db", default=None, help="覆盖数据库路径（调试用）")
     args = parser.parse_args()
 
@@ -307,9 +392,11 @@ def main() -> int:
             vector_ready = False
 
     if args.no_vector:
-        butler = Butler(db=db, settings=settings, vector_store=None)
+        butler = Butler(db=db, settings=settings, vector_store=None, auto_review=not args.no_review)
     else:
-        butler = Butler(db=db, settings=settings, vector_store=store)
+        butler = Butler(
+            db=db, settings=settings, vector_store=store, auto_review=not args.no_review
+        )
 
     butler.ensure_l1()
     view = butler.memory_view()
@@ -347,8 +434,11 @@ def main() -> int:
 
             print_turn(result)
             console.print()
+            # 话题切换/超时封存后，把被合上的书送去复盘
+            flush_pending(butler)
 
     finally:
+        flush_pending(butler)
         pending = butler.current_book_id
         if pending is not None:
             closed = butler.close_current_book()
@@ -357,6 +447,7 @@ def main() -> int:
                     f"[dim]退出前自动封存《{closed.title}》"
                     f"（{closed.chapter_count} 章 / {closed.char_count} 字）[/dim]"
                 )
+                flush_pending(butler)
         db.close()
         console.print("[dim]再见。[/dim]")
 

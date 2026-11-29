@@ -506,3 +506,125 @@ def test_parse_chapter_range() -> None:
     assert [c["seq"] for c in _parse_chapter_range("1,4", chapters)] == [1, 4]
     assert [c["seq"] for c in _parse_chapter_range("乱写", chapters)] == [1, 2, 3, 4]
     assert _parse_chapter_range("1", []) == []
+
+
+# ---------------------------------------------------------------- Phase 3 接入
+
+def _sleep_script() -> list:
+    """复盘流水线需要的三条假响应：digest / cbr / memory。"""
+    digest = json.dumps(
+        {
+            "book_title": "睡眠调整",
+            "book_summary": "用户尝试睡前把担忧写下来。",
+            "chapters": [{"seq": 1, "title": "入睡困难", "summary": "躺下就胡思乱想。"}],
+        },
+        ensure_ascii=False,
+    )
+    cbr = json.dumps(
+        {
+            "is_worth_recording": False,
+            "cbr_domain": "",
+            "trigger_symptoms": [],
+            "core_axiom": "",
+            "confidence": 0.0,
+        },
+        ensure_ascii=False,
+    )
+    memory = json.dumps(
+        {
+            "fact_updates": {},
+            "goal_additions": [],
+            "taboo_additions": [],
+            "strategy_additions": [],
+            "strategy_removals": [],
+        },
+        ensure_ascii=False,
+    )
+    return [make_response(digest), make_response(cbr), make_response(memory)]
+
+
+def test_auto_review_disabled_by_default(settings, db) -> None:
+    butler, _ = build(settings, db, [reply("好")])
+    assert butler.auto_review is False
+
+    butler.respond("聊聊睡眠")
+    closed = butler.close_current_book()
+
+    assert closed is not None
+    assert butler.pending_reviews == []
+
+
+def test_auto_review_queues_sealed_book(settings, db) -> None:
+    fake = FakeOpenAI([reply("好")])
+    llm = LLMClient(settings=settings, client=fake)
+    butler = Butler(db=db, llm=llm, settings=settings, auto_review=True)
+
+    result = butler.respond("聊聊睡眠")
+    butler.close_current_book()
+
+    assert butler.pending_reviews == [result.book_id]
+
+
+def test_new_book_seal_enqueues_review(settings, db) -> None:
+    fake = FakeOpenAI(
+        [reply("一"), topic("new_book"), reply("二")]
+    )
+    llm = LLMClient(settings=settings, client=fake)
+    butler = Butler(db=db, llm=llm, settings=settings, auto_review=True)
+
+    first = butler.respond("聊聊睡眠")
+    second = butler.respond("换个话题：工作汇报")
+
+    assert first.book_id in butler.pending_reviews
+    assert second.book_id not in butler.pending_reviews
+
+
+def test_run_pending_reviews_executes_and_clears(settings, db) -> None:
+    script = [reply("好")] + _sleep_script()
+    fake = FakeOpenAI(script)
+    llm = LLMClient(settings=settings, client=fake)
+    butler = Butler(db=db, llm=llm, settings=settings, auto_review=True)
+
+    result = butler.respond("聊聊睡眠")
+    butler.close_current_book()
+
+    reports = butler.run_pending_reviews()
+
+    assert len(reports) == 1
+    assert reports[0].book_id == result.book_id
+    assert reports[0].memory_changed is False
+    assert butler.pending_reviews == []
+    assert db.get_book(result.book_id)["reviewed_at"]
+
+
+def test_run_pending_reviews_reports_failure(settings, db) -> None:
+    """复盘失败要返回失败对象，且书保持未复盘以便重试。"""
+    script = [reply("好"), RuntimeError("sleep 模型挂了")]
+    fake = FakeOpenAI(script)
+    llm = LLMClient(settings=settings, client=fake)
+    butler = Butler(db=db, llm=llm, settings=settings, auto_review=True)
+
+    result = butler.respond("聊聊睡眠")
+    butler.close_current_book()
+    reports = butler.run_pending_reviews()
+
+    assert len(reports) == 1
+    assert getattr(reports[0], "failed", False) is True
+    assert db.get_book(result.book_id)["reviewed_at"] is None
+
+
+def test_sleep_backlog_only_unreviewed(settings, db) -> None:
+    script = [reply("一"), reply("二")] + _sleep_script() + _sleep_script()
+    fake = FakeOpenAI(script)
+    llm = LLMClient(settings=settings, client=fake)
+    butler = Butler(db=db, llm=llm, settings=settings, auto_review=False)
+
+    butler.respond("聊聊睡眠")
+    first = butler.close_current_book()
+    butler.respond("换个话题")
+    second = butler.close_current_book()
+
+    reports = butler.sleep_backlog()
+
+    assert {report.book_id for report in reports} == {first.book_id, second.book_id}
+    assert butler.sleep_backlog() == []  # 都已复盘

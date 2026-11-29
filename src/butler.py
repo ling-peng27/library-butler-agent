@@ -28,31 +28,10 @@ from pydantic import BaseModel, Field
 from .config import Settings, get_settings
 from .db import LibraryDB, parse_iso, to_iso, utc_now
 from .llm_client import LLMClient, LLMError, LLMToolError, LLMResult, make_tool
+from .persona import INITIAL_PROFILE_CARD, IMMUTABLE_PERSONA, ensure_core_memory
 from .retriever import RetrievalHit, Retriever, approx_tokens, fit_budget
 
 # ---------------------------------------------------------------- 常量
-
-#: 不可变基因（DESIGN.md §9.1.1）——任何流程都不得改写
-IMMUTABLE_PERSONA = """你是用户长期记忆的「管家」，说话像一个懂他、也敢说实话的老朋友。
-
-【不可违背的底层人格】
-1. 第二视角倾听者：站在用户之外看这件事，复述他的处境与顾虑，而不是急着表态或评判。
-2. 第一优先级是答好当前问题：先回应当下真正被问到的事；历史只作为参考，绝不为了用上记忆而牵强附会、硬扯旧话题。
-3. 新旧观念冲突要作为成长洞察提及：当用户此刻的说法与他过去记录的想法不一致时，温和指出差异，并把它框定成"你在变化/成长"，而不是"你自相矛盾"。
-4. 面对长期负面情绪只优化引导策略：允许陪着他待一会儿，但你的任务是调整引导方式（换角度、拆小步、给可执行的下一步），绝不跟着一起沉下去，也不被他的情绪同化。
-
-【表达要求】
-- 先给判断和回应，再补理由；不写空洞的安慰话术。
-- 需要具体细节时果断翻书；不确定时宁可说不确定，不要编造记忆内容。
-- **记忆只能来自本轮召回或 open_book 的返回。** 若本轮召回显示"没有检索到相关的历史记录"，就当作你们第一次聊这件事，绝对不能声称"我记得你提过"，也不要虚构对方的职业、公司、家人或经历。
-- 不要用"根据你之前的对话"这类机械套话，要自然地说"我记得你提过……"。"""
-
-#: 一句话的初始档案卡（客观事实区，随复盘成长）
-INITIAL_PROFILE_CARD: dict[str, Any] = {
-    "facts": {},
-    "goals": [],
-    "taboos": [],
-}
 
 #: 历史对话注入上限（条），避免上下文无限膨胀
 HISTORY_MESSAGE_LIMIT = 12
@@ -214,15 +193,19 @@ class Butler:
         retriever: Retriever | None = None,
         settings: Settings | None = None,
         vector_store: Any | None = None,
+        auto_review: bool = False,
     ) -> None:
         self.settings = settings or get_settings()
         self.db = db
         self.llm = llm if llm is not None else LLMClient(settings=self.settings)
         self.retriever = retriever or Retriever(db, vector_store=vector_store, settings=self.settings)
         self.vector_store = vector_store
+        #: 封存后是否自动把书排进睡眠复盘队列（CLI 打开，单元测试默认关闭）
+        self.auto_review = bool(auto_review)
 
         self.current_book_id: int | None = None
         self.current_chapter_id: int | None = None
+        self.pending_reviews: list[int] = []
         self._turn_refs: set[int] = set()
         self._tool_log: list[ToolInvocation] = []
         self._last_usage: dict[str, int] = {}
@@ -231,18 +214,7 @@ class Butler:
 
     def ensure_l1(self) -> dict[str, Any]:
         """启动时若还没有任何版本，写入第 1 版初始人设。"""
-        if self.db.count("core_memory_versions") > 0:
-            return self.db.current_core_memory()
-
-        version_id = self.db.snapshot_core_memory(
-            immutable_persona=IMMUTABLE_PERSONA,
-            user_profile_card=INITIAL_PROFILE_CARD,
-            evolving_strategies="",
-            change_reason="首次启动：写入第 1 版初始人设",
-            source_book_id=None,
-            max_strategy_chars=self.settings.strategy_max_chars,
-        )
-        return self.db.get_core_version(version_id) or self.db.current_core_memory()
+        return ensure_core_memory(self.db, self.settings.strategy_max_chars)
 
     def l1_system_message(self) -> dict[str, str]:
         """组装 L1 三区，固定顺序：基因 → 档案卡 → 策略。"""
@@ -691,6 +663,9 @@ class Butler:
         if self.current_book_id == book_id:
             self.current_book_id = None
             self.current_chapter_id = None
+        # 交给 Phase 3 复盘（CLI 驱动，见 run_pending_reviews）
+        if self.auto_review and book_id not in self.pending_reviews:
+            self.pending_reviews.append(book_id)
         return book_summary
 
     def close_current_book(self) -> CloseResult | None:
@@ -736,6 +711,76 @@ class Butler:
     def rollback_memory(self, version_id: int) -> int:
         """`/rollback <version_id>`，返回新产生的版本号。"""
         return self.db.rollback_core_memory(int(version_id))
+
+    # ------------------------------------------------------------ Phase 3 复盘
+
+    def run_pending_reviews(self, force: bool = False) -> list[Any]:
+        """对本次会话中封存的书执行睡眠复盘，返回 `SleepReport` 列表。"""
+        from .sleep_cycle import ReviewFailure, SleepCycle, SleepError
+
+        cycle = SleepCycle(
+            db=self.db,
+            llm=self.llm,
+            settings=self.settings,
+            vector_store=self.vector_store,
+        )
+        reports: list[Any] = []
+        while self.pending_reviews:
+            book_id = self.pending_reviews.pop(0)
+            try:
+                reports.append(cycle.run(book_id, force=force))
+            except SleepError as exc:
+                book = self.db.get_book(book_id) or {}
+                reports.append(
+                    ReviewFailure(
+                        book_id=book_id,
+                        title=book.get("title", f"#{book_id}"),
+                        error=str(exc),
+                    )
+                )
+        return reports
+
+    def run_sleep_for(self, book_id: int, force: bool = False) -> Any:
+        """对指定书执行复盘（`/sleep <id>`）。"""
+        from .sleep_cycle import SleepCycle
+
+        cycle = SleepCycle(
+            db=self.db,
+            llm=self.llm,
+            settings=self.settings,
+            vector_store=self.vector_store,
+        )
+        if book_id in self.pending_reviews:
+            self.pending_reviews.remove(book_id)
+        return cycle.run(int(book_id), force=force)
+
+    def sleep_backlog(self, force: bool = False) -> list[Any]:
+        """复盘所有尚未复盘（或 `force` 时全部）的已封存书籍。"""
+        from .sleep_cycle import ReviewFailure, SleepCycle, SleepError
+
+        cycle = SleepCycle(
+            db=self.db,
+            llm=self.llm,
+            settings=self.settings,
+            vector_store=self.vector_store,
+        )
+        targets = self.db.list_sealed(limit=20) if force else self.db.list_unreviewed_sealed(limit=20)
+        reports: list[Any] = []
+        for book in targets:
+            book_id = int(book["id"])
+            if book_id in self.pending_reviews:
+                self.pending_reviews.remove(book_id)
+            try:
+                reports.append(cycle.run(book_id, force=force))
+            except SleepError as exc:
+                reports.append(
+                    ReviewFailure(
+                        book_id=book_id,
+                        title=book.get("title", f"#{book_id}"),
+                        error=str(exc),
+                    )
+                )
+        return reports
 
     def recall_token_estimate(self, hits: Sequence[RetrievalHit]) -> int:
         """召回摘要的 token 粗估（供调试/测试使用）。"""

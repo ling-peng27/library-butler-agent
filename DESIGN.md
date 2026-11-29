@@ -194,8 +194,9 @@ CREATE TABLE books (
     topic       TEXT,
     status      TEXT NOT NULL DEFAULT 'open',   -- open | sealed
     summary     TEXT DEFAULT '',
-    cbr_json    TEXT,                           -- {trigger_symptoms, core_axiom} 判例索引
+    cbr_json    TEXT,                           -- {cbr_domain, trigger_symptoms, core_axiom, confidence}
     importance  REAL NOT NULL DEFAULT 0.5,
+    reviewed_at TEXT,                           -- Phase 3 复盘完成时间（NULL=待复盘）
     created_at  TEXT NOT NULL,
     sealed_at   TEXT,
     updated_at  TEXT NOT NULL
@@ -225,6 +226,7 @@ CREATE TABLE links (
     created_by     TEXT NOT NULL DEFAULT 'model', -- user | model | import（关联来源）
     is_severed     INTEGER NOT NULL DEFAULT 0,  -- 1=已被判为无效关联，检索时过滤
     severed_at     TEXT,                        -- 切断时间（可解释性/复盘用）
+    ineffective_count INTEGER NOT NULL DEFAULT 0, -- 连续被判"无效引用"的次数
     last_touched_at TEXT NOT NULL,
     created_at     TEXT NOT NULL,
     UNIQUE (src_book_id, dst_book_id, relation),
@@ -352,7 +354,7 @@ CREATE VIRTUAL TABLE books_fts    USING fts5(seg_text);
 | --- | --- | --- | --- |
 | **Phase 1** | 基础设施层：配置、存储、向量、LLM 接入、检索 | `config.py` `db.py` `vector_store.py` `llm_client.py` `retriever.py` + `tests/` | `pytest` 全绿；**真机已验证**落盘 + 512 维向量 + cosine + 混合召回 ✅ **已完成（122 项测试通过）** |
 | **Phase 2** | 管家对话层 + CLI | `butler.py` `main.py`（`/close` `/books` `/memory` `/rollback` `/sleep` `/exit`） | 多轮对话、按需翻书、超时自动封存 ✅ **已完成（157 项测试通过）** → 规范见 §9.1 |
-| Phase 3 | 睡眠复盘与图谱演化 | `sleep_cycle.py`、书内章节整理、权重复盘、L1 微调 | 封存后台作业产出章节摘要与边权更新 → **详见 §9.2** |
+| Phase 3 | 睡眠复盘与图谱演化 | `sleep_cycle.py`、书内章节整理、权重复盘、L1 微调 | 封存后台作业产出章节摘要与边权更新 ✅ **已完成（202 项测试通过）** → 规范见 §9.2 |
 | Phase 4 | 冷启动导入与 CBR 判例索引 | `importer.py`、判例提炼与触发提醒 | 历史对话批量入库，症状命中能主动提醒 → **详见 §9.3** |
 | Phase 5 | 可选 Web UI | Streamlit/FastAPI | 可浏览书架、图谱与档案卡 |
 
@@ -462,24 +464,36 @@ L1 是**每轮都注入**的常驻上下文，必须严格分区，禁止混装�
 #### ② CBR 判例提炼（按需）
 
 - 仅当本书含**高价值处事复盘/踩坑总结**时才提炼，否则 `cbr_json` 留空（不硬造）。
-- 输出结构：`{"trigger_symptoms": [...], "core_axiom": "...", "confidence": 0~1}`。
-- `trigger_symptoms` 用于 Phase 4 的症状命中提醒；`confidence < 0.5` 不入索引。
+- 输出结构：`{"cbr_domain": "...", "trigger_symptoms": [...], "core_axiom": "...", "confidence": 0~1}`。
+  - `cbr_domain`：困境领域（工作推进 / 亲密关系 / 健康作息 / 决策犹豫 …）。
+  - `trigger_symptoms`：将来同类困境的先验命中症状，2~5 条。
+  - `core_axiom`：一句话核心公理。
+- `confidence < 0.5` 或 `core_axiom` 为空 → 不入索引。
 
 #### ③ 引用有效性打分与图谱演化
 
-- 依据本书所有 `messages.referenced_book_ids` 统计每本被引书的**实际帮助度**：
-  - 正向信号：被引用后本轮对话推进明显（如该轮产生了新的 chapter 或摘要被采纳）；
-  - 负向信号：被引用后话题仍反复绕回原点、或用户明确否定。
-- 动态调整对应 `links.weight`（`+/- delta`，clamp 到 `[0, 1]`），并刷新 `last_touched_at`。
-- **连续无效**（默认连续 3 次被引且零推进）→ `is_severed = 1` + 写 `severed_at`；后续再验证有效可复活（置回 0）。
-- 本书与其他书的新关联若被识别出来，`upsert_link` 建边（初始 `weight` 保守取 0.3～0.5）。
+- 依据本书所有 `messages.referenced_book_ids` 统计被引书，交给 `SLEEP_MODEL` 打 0.0~1.0 的**实际帮助度**。
+- 边权更新：`new = clamp(old + (helpfulness - 0.5) * α, 0, 1)`，模型边 `α=0.8`、用户边 `α=0.4`（对用户判断更谨慎）。
+- 帮助度 `< 0.3` 记一次"无效"：`ineffective_count += 1`；否则清零。
+- 连续无效达到 `SEVER_THRESHOLD`（默认 3）→ `is_severed = 1` + `severed_at`；
+  **`created_by='user'` 的边需要 2 倍阈值**（默认 6）才会被自动切断。
+- 本书与某被引书之间原本没有边时：帮助度 ≥ 0.6 才建边（`weight = 0.3 + 0.4×helpfulness`，`created_by='model'`），避免噪声关联。
+- 已断链的边不重复断链；后续再验证有效可 `unsever_link` 复活。
 
 #### ④ L1 增量微调
 
-- 仅微调 `evolving_strategies`（与 `user_profile_card` 的客观事实），**绝不触碰** `immutable_persona`。
-- `evolving_strategies` 必须**合并同类项**后严格 ≤ **800 字**；超限则压缩/合并旧条目，仍超限则拒绝提交并告警。
-- 每次微调前在 `core_memory_versions` **新增一行快照**（含 `change_reason`、`source_book_id`），再更新当前指针。
+- 仅微调 `evolving_strategies` 与 `user_profile_card`，**绝不触碰** `immutable_persona`。
+- 模型只输出**增量补丁**（`fact_updates` / `goal_additions` / `taboo_additions` / `strategy_additions` / `strategy_removals`），由代码合并，避免整体重写导致漂移。
+- 策略合并规则（`merge_strategies`）：归一化去重 → 按 removals 淘汰 → 追加新条目 → 仍超限则**从最旧开始丢弃** → 单条仍超限则硬截断。
+- `evolving_strategies` 严格 ≤ **`STRATEGY_MAX_CHARS`（800 字）**；`snapshot_core_memory` 在写入处再做一次硬校验，超限直接拒绝提交。
+- 每次变动前在 `core_memory_versions` **新增一行快照**（含 `change_reason`、`source_book_id`），再更新当前指针。
 - `/rollback <version_id>`：写回该版本三字段，并**再追加**一行记录回滚动作（历史线性可追溯，不删除）。
+
+#### ⑤ 触发时机与幂等
+
+- 自动触发：`/close`、话题切换封存、超时封存、`/exit` 前封存（CLI 用 `--no-review` 可关闭）。
+- 手动触发：`/sleep`（所有未复盘的 sealed 书）、`/sleep <id>`（指定书）、`/sleep <id> --force`（重跑）。
+- `books.reviewed_at` 记录复盘时间，未复盘的书才会被批量处理；失败不写 `reviewed_at`，可直接重试。
 
 ---
 

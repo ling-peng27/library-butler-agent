@@ -234,13 +234,15 @@ flowchart TB
 | **`start_web.bat`** | 自动备份 → 启动 Streamlit 并打开浏览器 |
 | **`start_cli.bat`** | 自动备份 → 启动命令行版对话 |
 
-> 脚本已处理**路径含空格**的情况（本项目就是 `<项目目录>`），
+> 脚本用 `cd /d "%~dp0"` 自动定位到自身所在目录，
+> **放在任何路径下（含空格、中文、其它盘符）都能直接双击运行**，
 > 并会自动切换 UTF-8 代码页避免中文乱码。
 
 ### 4.2 手动启动
 
 ```powershell
-cd "<项目目录>"
+# 在项目根目录下执行
+cd <你克隆下来的项目目录>
 
 # 依赖
 pip install -r requirements.txt
@@ -278,18 +280,96 @@ python scripts/fetch_bge_model.py --check  # 校验完整性
 
 ---
 
-## 五、界面一览
+## 五、🎬 5 分钟体验 Demo 模式
+
+**不想配密钥、不想导入数据，也想看完整效果？** 一条命令生成一套 100% 虚构的演示图书馆。
+
+### 5.1 三步跑通
+
+```powershell
+# ① 装依赖（已有环境可跳过）
+pip install -r requirements.txt
+
+# ② 双击 start_web.bat --demo
+#    首次会自动生成演示库，然后打开浏览器
+```
+
+或者手动：
+
+```powershell
+python scripts/seed_demo.py                 # 生成 data/demo.db（约 3 秒，不调用任何大模型）
+python -m streamlit run web_app.py -- --db data/demo.db
+```
+
+> **零 Token 消耗**：演示数据全部是硬编码的虚构内容，生成过程不调用任何 LLM。
+
+### 5.2 演示库包含什么
+
+虚构角色 **「林川」**（产品经理）的 9 本书，跨工作、人际、健康、运动、兴趣、职业决策六个话题：
+
+| # | 书名 | 话题 |
+| --- | --- | --- |
+| 1 | 接手新项目的第一周 | 工作推进 |
+| 2 | 和室友关于噪音的那次谈话 | 人际沟通 |
+| 3 | 深夜睡不着时的脑子 | 健康作息 |
+| 4 | 把五公里跑进三十分钟 | 运动习惯 |
+| 5 | 吉他入门第一课 | 兴趣学习 |
+| 6 | 转岗还是留下 | 职业决策 |
+| 7 | 一次失败的用户访谈 ⚡ | 工作复盘 |
+| 8 | 学会说这个我做不完 ⚡ | 工作边界 |
+| 9 | 从焦虑到具体 ⚡ | 情绪管理 |
+
+- **16 个章节**（每章都有摘要层 + 完整对话原文）
+- **12 条交织的关联边**（含 2 条 `created_by='user'` 人工确认的边）
+- **3 张 CBR 判例卡片**（⚡ 标记，含领域 / 触发症状 / 核心公理）
+- **2 个 L1 版本**（v1 初始人设 → v2 宏观扫描后的完整档案卡与 207 字策略）
+
+演示库写入独立文件 `data/demo.db` 与 `data/demo.db.chroma`，
+**与你的真实库 `data/library.db` 完全隔离**，不会互相污染。
+
+### 5.3 用演示库截图
+
+演示数据全部虚构，**可以放心截图发到任何地方**。星图页面右上角有 plotly 自带的
+「Download plot as a PNG」按钮，直接导出即可。
+
+截图建议放在 `docs/images/`，README 已预留位置：
+
+| 文件 | 建议内容 |
+| --- | --- |
+| `docs/images/chat-perspective.png` | 伴生对话室（左对话 + 右实时透视） |
+| `docs/images/graph.png` | 认知关联星图 |
+| `docs/images/shelf-cbr.png` | 书架与 CBR 判例墙 |
+| `docs/images/brain.png` | 管家大脑（L1 三区 + 版本历史） |
+
+### 5.4 切换库的其他方式
+
+```powershell
+# 命令行参数
+python -m streamlit run web_app.py -- --db data/demo.db
+
+# 环境变量
+$env:LB_DB_PATH = "data/demo.db"; python -m streamlit run web_app.py
+
+# 直接标记为演示模式（自动找 data/demo.db）
+$env:LB_DEMO = "1"; python -m streamlit run web_app.py
+```
+
+侧边栏会显示当前用的是「演示库（纯虚构）」还是真实库，避免误操作。
+
+---
+
+## 六、界面一览
 
 | 页面 | 内容 |
 | --- | --- |
 | 💬 **伴生对话室** | 左栏聊天（显示当前书名/章号、一键封存复盘）；右栏实时透视本轮召回、工具调用、CBR 命中 |
 | 🕸️ **认知关联星图** | plotly 交互图，按边权/来源筛选、隐藏断链、⚡星形标出有判例的书、悬停看摘要 |
-| 📚 **书架 & 判例墙** | 91 本书搜索筛选；整书摘要 → 各章摘要 → 原文逐层下钻；单本重跑复盘 / 彻底删除；CBR 卡片墙按领域筛选 |
-| 🧠 **管家大脑** | 基因区只读；档案卡与策略可编辑（实时 `199/800` 字）；版本历史一键回滚；手动建边/断链；孤儿向量清理 |
+| 📚 **书架 & 判例墙** | 藏书搜索筛选；整书摘要 → 各章摘要 → 原文逐层下钻；单本重跑复盘 / 彻底删除；CBR 卡片墙按领域筛选 |
+| 🧠 **管家大脑** | 基因区只读；档案卡与策略可编辑（实时 `xxx/800` 字）；版本历史一键回滚；手动建边/断链；孤儿向量清理 |
 
 ---
 
-## 六、常用命令
+## 七、常用命令
 
 | 命令 | 作用 |
 | --- | --- |
@@ -307,19 +387,25 @@ python scripts/fetch_bge_model.py --check  # 校验完整性
 
 ---
 
-## 七、目录结构
+## 八、目录结构
 
 ```text
 ├── main.py                 # CLI 入口
-├── web_app.py              # Streamlit 可视化
-├── start_web.bat           # 一键启动 Web（含备份）
+├── web_app.py              # Streamlit 可视化（支持 --db 切库）
+├── start_web.bat           # 一键启动 Web（--demo 可进演示模式）
 ├── start_cli.bat           # 一键启动 CLI（含备份）
 ├── DESIGN.md               # 完整开发蓝图（各阶段规范）
+├── LICENSE                 # MIT
 ├── requirements.txt
-├── .env                    # 密钥与模型配置（gitignore）
-├── data/                   # 运行期数据（gitignore）
-│   ├── library.db
+├── .env.example            # 配置模板（复制为 .env 后填写）
+├── .gitignore              # 密钥 / 数据 / 备份 / 凭据 全部忽略
+├── .streamlit/config.toml  # Streamlit 通用配置（不含敏感信息）
+├── docs/images/            # 演示截图（放这里）
+├── data/                   # 运行期数据（gitignore，绝不提交）
+│   ├── library.db          #   真实记忆库
+│   ├── demo.db             #   虚构演示库（seed_demo.py 生成）
 │   ├── chroma_db/
+│   ├── demo.db.chroma/
 │   ├── models/bge-small-zh-v1.5/
 │   └── backups/
 ├── src/
@@ -333,13 +419,16 @@ python scripts/fetch_bge_model.py --check  # 校验完整性
 │   ├── sleep_cycle.py      # 睡眠复盘四步流水线
 │   ├── importer.py         # Markdown 批量导入（断点续传 / 零成本建网）
 │   └── backup.py           # SQLite Online Backup 滚动备份
-├── scripts/                # 冒烟脚本与模型拉取
+├── scripts/
+│   ├── seed_demo.py        # 生成纯虚构演示库
+│   ├── fetch_bge_model.py  # 从魔搭拉取 bge 权重
+│   └── smoke_*.py          # 冒烟自检脚本
 └── tests/                  # 324 项单元测试
 ```
 
 ---
 
-## 八、测试
+## 九、测试
 
 ```powershell
 python -m pytest              # 全部（约 10 秒，不联网）
@@ -364,7 +453,7 @@ python -m pytest -k "graph" -v
 
 ---
 
-## 九、注意事项
+## 十、注意事项
 
 - **`.env` 与 `data/` 已在 `.gitignore` 中**，密钥与个人记忆不会被提交。
 - 备份用 `sqlite3.Connection.backup()` 而非文件拷贝——WAL 模式下直接 copy 可能丢最新事务。
@@ -374,7 +463,7 @@ python -m pytest -k "graph" -v
 
 ---
 
-## 十、许可与致谢
+## 十一、许可与致谢
 
 个人项目，供学习与自用。灵感来自图书馆学、认知科学的间隔重复与联想记忆理论，
 以及 CBR（Case-Based Reasoning）思想。

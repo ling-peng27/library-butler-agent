@@ -43,6 +43,74 @@ SOURCE_LABELS = {"user": "人工", "import": "导入", "model": "模型"}
 STATUS_LABELS = {"open": "进行中", "sealed": "已封存"}
 
 
+# ---------------------------------------------------------------- 库路径覆盖
+
+#: 环境变量名（与 CLI 参数等价，便于脚本/容器指定）
+ENV_DB = "LB_DB_PATH"
+ENV_CHROMA = "LB_CHROMA_DIR"
+ENV_DEMO = "LB_DEMO"
+
+
+def _parse_cli_override() -> dict[str, str]:
+    """解析 `streamlit run web_app.py -- --db data/demo.db` 里的 `--` 之后参数。"""
+    overrides: dict[str, str] = {}
+    args = sys.argv[1:]
+    if "--" in args:
+        args = args[args.index("--") + 1:]
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in ("--db", "--chroma") and index + 1 < len(args):
+            overrides[token.lstrip("-")] = args[index + 1]
+            index += 2
+            continue
+        if token.startswith("--db="):
+            overrides["db"] = token.split("=", 1)[1]
+        elif token.startswith("--chroma="):
+            overrides["chroma"] = token.split("=", 1)[1]
+        elif token == "--demo":
+            overrides["demo"] = "1"
+        index += 1
+    return overrides
+
+
+def resolve_paths() -> tuple[str, str, str]:
+    """决定本次会话使用哪个库，返回 `(db_path, chroma_dir, 来源说明)`。
+
+    优先级：命令行参数 > 环境变量 > `.env` 默认值。
+    选择演示库时，向量目录默认切到 `<db>.chroma`，与真实库完全隔离。
+    """
+    import os
+
+    overrides = _parse_cli_override()
+    settings = get_settings()
+
+    db_value = overrides.get("db") or os.getenv(ENV_DB, "")
+    is_demo = bool(overrides.get("demo")) or os.getenv(ENV_DEMO, "").lower() in ("1", "true", "yes")
+
+    if not db_value and is_demo:
+        db_value = str(PROJECT_ROOT / "data" / "demo.db")
+
+    if not db_value:
+        return str(settings.db_path), str(settings.chroma_dir), "默认库"
+
+    db_path = Path(db_value).expanduser()
+    if not db_path.is_absolute():
+        db_path = (PROJECT_ROOT / db_path).resolve()
+
+    chroma_value = overrides.get("chroma") or os.getenv(ENV_CHROMA, "")
+    if chroma_value:
+        chroma = Path(chroma_value).expanduser()
+        if not chroma.is_absolute():
+            chroma = (PROJECT_ROOT / chroma).resolve()
+    else:
+        # 关键：非默认库必须用独立向量目录，避免 chapter_id 互相覆盖
+        chroma = db_path.with_name(db_path.name + ".chroma")
+
+    label = "演示库（纯虚构）" if "demo" in db_path.name else "自定义库"
+    return str(db_path), str(chroma), label
+
+
 # ---------------------------------------------------------------- 资源缓存
 
 @st.cache_resource(show_spinner="正在加载配置与数据库…")
@@ -51,7 +119,7 @@ def load_settings() -> Settings:
 
 
 @st.cache_resource(show_spinner="正在加载向量模型（约 96MB，仅首次）…")
-def load_vector_store(chroma_dir: str, embedding_model: str):
+def load_vector_store(chroma_dir: str, embedding_model: str, collection: str = "chapters"):
     """缓存向量库实例：避免每次点击都重新加载 bge 模型。"""
     from src.vector_store import VectorStore
 
@@ -59,6 +127,7 @@ def load_vector_store(chroma_dir: str, embedding_model: str):
     store = VectorStore(
         persist_dir=chroma_dir,
         model_name=embedding_model,
+        collection=collection,
         settings=settings,
     )
     # 触发一次初始化；注意必须赋值，裸表达式会被 Streamlit magic 渲染到页面上
@@ -67,11 +136,22 @@ def load_vector_store(chroma_dir: str, embedding_model: str):
 
 
 @st.cache_resource(show_spinner="正在初始化管家…")
-def load_butler(db_path: str, chroma_dir: str, embedding_model: str, with_vector: bool):
-    """缓存管家实例（含 DB / Retriever / LLMClient）。"""
-    settings = load_settings()
-    db = LibraryDB(db_path)
-    store = load_vector_store(chroma_dir, embedding_model) if with_vector else None
+def load_butler(
+    db_path: str, chroma_dir: str, embedding_model: str, with_vector: bool, collection: str
+):
+    """缓存管家实例（含 DB / Retriever / LLMClient）。
+
+    注意：settings 也要跟着切库，否则 butler.settings.db_path 会指向另一个库。
+    """
+    from dataclasses import replace
+
+    settings = replace(
+        load_settings(),
+        db_path=Path(db_path),
+        chroma_dir=Path(chroma_dir),
+    )
+    db = LibraryDB(str(settings.db_path))
+    store = load_vector_store(chroma_dir, embedding_model, collection) if with_vector else None
     butler = Butler(db=db, settings=settings, vector_store=store, auto_review=True)
     butler.ensure_l1()
     return butler, db
@@ -80,11 +160,14 @@ def load_butler(db_path: str, chroma_dir: str, embedding_model: str, with_vector
 def get_butler():
     settings = load_settings()
     with_vector = st.session_state.get("use_vector", True)
+    db_path, chroma_dir, _label = resolve_paths()
+    collection = "demo_chapters" if "demo" in Path(db_path).name else "chapters"
     return load_butler(
-        str(settings.db_path),
-        str(settings.chroma_dir),
+        db_path,
+        chroma_dir,
         settings.embedding_model,
         with_vector,
+        collection,
     )
 
 
@@ -146,7 +229,7 @@ def render_chat() -> None:
 
         dialogue = butler.recent_dialogue(limit=60)
         if not dialogue:
-            st.info("开始和管家说点什么吧。它会自动检索你过去 90 本书里的记忆。")
+            st.info(f"开始和管家说点什么吧。它会自动检索你过去 {db.count('books')} 本书里的记忆。")
 
         for message in dialogue:
             avatar = "🧑" if message["role"] == "user" else "📚"
@@ -601,7 +684,6 @@ def render_book_detail(db: LibraryDB, book_id: int, show_actions: bool = False) 
 
 def render_brain() -> None:
     butler, db = get_butler()
-    settings = load_settings()
 
     memory = butler.memory_view()
 
@@ -736,7 +818,8 @@ def render_brain() -> None:
             butler.vector_store.delete(orphans)
             st.success("已清理")
             st.rerun()
-    st.caption(f"数据库：{settings.db_path} · 向量库：{settings.chroma_dir}")
+    _db_path, _chroma_dir, _label = resolve_paths()
+    st.caption(f"数据库：{_db_path} · 向量库：{_chroma_dir}")
 
 
 # ---------------------------------------------------------------- 入口
@@ -750,10 +833,18 @@ def main() -> None:
     )
 
     settings = load_settings()
+    db_path, chroma_dir, lib_label = resolve_paths()
+    is_demo = "demo" in Path(db_path).name
 
     with st.sidebar:
         st.title("📚 图书馆管家")
         st.caption("类图书馆记忆架构 · 个人认知伴生 Agent")
+
+        if is_demo:
+            st.success(f"🧪 {lib_label}\n\n`{Path(db_path).name}`")
+        else:
+            st.info(f"📚 {lib_label}：`{Path(db_path).name}`")
+
         st.divider()
 
         page = st.radio(
@@ -778,11 +869,14 @@ def main() -> None:
             language="text",
         )
 
-        db = LibraryDB(str(settings.db_path))
+        db = LibraryDB(str(Path(db_path)))
         stats = st.columns(2)
         stats[0].metric("藏书", db.count("books"))
         stats[1].metric("边", db.count("links"))
         db.close()
+
+        if not is_demo:
+            st.caption("💡 想看无隐私的演示数据？\n双击 `start_web.bat --demo`")
 
     try:
         if page.startswith("💬"):

@@ -4,12 +4,16 @@ setlocal EnableExtensions
 
 rem ============================================================
 rem  图书馆管家 · Web 可视化界面一键启动
-rem  1) 切到脚本所在目录（自动处理路径含空格）
-rem  2) 用 SQLite Online Backup API 做一次一致性备份
-rem  3) 启动 Streamlit 并自动打开浏览器
+rem
+rem  用法：
+rem      start_web.bat              启动你自己的真实库
+rem      start_web.bat --demo       启动纯虚构演示库（无隐私风险，适合截图）
+rem      start_web.bat --db 路径    指定其它库
+rem
+rem  流程：切到脚本目录 → 依赖自检 → 安全备份 → 启动 Streamlit
 rem ============================================================
 
-rem %~dp0 带尾随反斜杠；cd /d 支持跨盘符切换
+rem %~dp0 带尾随反斜杠；cd /d 支持跨盘符与含空格路径
 cd /d "%~dp0"
 
 title 图书馆管家 · Web
@@ -46,11 +50,37 @@ if errorlevel 1 (
     )
 )
 
-rem ---------- 安全备份 ----------
-echo [1/2] 正在做数据库安全备份...
-%PY% -c "import sys; sys.path.insert(0,'.'); from src.config import get_settings; from src.backup import backup_on_startup; s=get_settings(); r=backup_on_startup(s.db_path, keep=5, tag='web'); print('  ' + r.describe())"
-if errorlevel 1 (
-    echo [警告] 备份步骤异常，但继续启动（不影响使用）。
+rem ---------- 解析 --demo ----------
+set "DEMO=0"
+echo %* | findstr /C:"--demo" >nul && set "DEMO=1"
+
+if "%DEMO%"=="1" (
+    if not exist "data\demo.db" (
+        echo [准备] 未发现演示库，正在生成纯虚构 Demo 数据...
+        %PY% "scripts\seed_demo.py"
+        if errorlevel 1 (
+            echo [错误] 演示库生成失败。
+            pause
+            exit /b 1
+        )
+    )
+    echo [模式] 演示库 ^（纯虚构数据，无隐私风险^）
+    set "LB_DEMO=1"
+    set "STREAMLIT_ARGS=-- --demo"
+) else (
+    echo [模式] 真实库
+    set "STREAMLIT_ARGS=%*"
+)
+
+rem ---------- 安全备份（演示库不需要）----------
+if "%DEMO%"=="1" (
+    echo [1/2] 演示库无需备份，跳过。
+) else (
+    echo [1/2] 正在做数据库安全备份...
+    %PY% -c "import sys; sys.path.insert(0,'.'); from src.config import get_settings; from src.backup import backup_on_startup; s=get_settings(); r=backup_on_startup(s.db_path, keep=5, tag='web'); print('  ' + r.describe())"
+    if errorlevel 1 (
+        echo [警告] 备份步骤异常，但继续启动（不影响使用）。
+    )
 )
 
 echo.
@@ -59,9 +89,10 @@ echo       浏览器会自动打开；关闭本窗口即可停止服务。
 echo.
 
 rem 预置 Streamlit 凭据文件，跳过首次运行的邮箱询问
-%PY% -c "import os,pathlib; p=pathlib.Path(os.path.expanduser('~/.streamlit/credentials.toml')); p.parent.mkdir(parents=True,exist_ok=True); p.exists() or p.write_text('[general]\nemail = \"\"\n', encoding='utf-8')"
+%PY% -c "import os,pathlib; p=pathlib.Path(os.path.expanduser('~/.streamlit/credentials.toml')); p.parent.mkdir(parents=True,exist_ok=True); p.exists() or p.write_text('[general]\nemail = \"\"\n', encoding='utf-8')" >nul 2>nul
 set "STREAMLIT_BROWSER_GATHER_USAGE_STATS=false"
-%PY% -m streamlit run "web_app.py" --server.headless=false --server.fileWatcherType=none
+
+%PY% -m streamlit run "web_app.py" --server.headless=false --server.fileWatcherType=none %STREAMLIT_ARGS%
 
 echo.
 echo 服务已停止。

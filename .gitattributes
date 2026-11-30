@@ -1,0 +1,31 @@
+# ============================================================
+#  Git 行尾策略
+# ============================================================
+# 默认：文本文件在仓库中存 LF，checkout 时由 core.autocrlf 决定
+* text=auto
+
+# Windows 批处理：必须原样存储 CRLF。
+#
+# 为什么用 -text 而不是 eol=crlf：
+#   eol=crlf 只影响 `git checkout`，仓库 blob 里仍是 LF；
+#   而 GitHub 的 "Download ZIP" 是从 blob 直接打包、不做转换，
+#   拿到手就是 LF 版 .bat，cmd.exe 会把多行拼接解析，
+#   表现为 "Maximum setlocal recursion level reached" 或无限报错。
+#   -text 表示"不做任何行尾转换"，工作区是 CRLF 就存 CRLF。
+*.bat -text
+*.cmd -text
+
+# PowerShell 脚本同理
+*.ps1 -text
+
+# 二进制
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.db binary
+*.whl binary

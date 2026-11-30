@@ -238,6 +238,14 @@ flowchart TB
 > **放在任何路径下（含空格、中文、其它盘符）都能直接双击运行**，
 > 并会自动切换 UTF-8 代码页避免中文乱码。
 
+> [!IMPORTANT]
+> `.bat` 文件**必须是 CRLF 换行**。仓库已用 `.gitattributes` 的 `*.bat -text`
+> 把 CRLF 原样存进 blob，所以 `git clone`、GitHub「Download ZIP」都能直接运行。
+>
+> 如果你用编辑器改过这两个脚本，请确认保存为 CRLF（Windows 换行）。
+> 保存成 LF 会让 `cmd.exe` 把多行拼成一行解析，症状是终端无限刷屏并报
+> `Maximum setlocal recursion level reached`。
+
 ### 4.2 手动启动
 
 ```powershell
